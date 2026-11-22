@@ -237,25 +237,74 @@ impl ActionAbstraction {
     }
 }
 
-/// Identifies one information set for CFR: which player is deciding,
-/// their card bucket, the street, and the abstracted betting history so
-/// far this street (raise count + facing-bet state is enough to
-/// reconstruct legality; full action-type sequence is kept for the
-/// regret-table key so distinct lines aren't conflated).
+/// How many earlier-street raises/all-ins the key remembers (capped).
+pub const PRIOR_RAISES_CAP: u8 = 3;
+
+/// Identifies one information set for CFR.
+///
+/// Sprint 15 item #1 fix: the key used to embed the ENTIRE hand's action
+/// list, so every distinct betting line was its own info set (12M river
+/// sets after 500 iterations, nearly all visited about once, strategy
+/// still uniform). It now keeps only the actions taken so far THIS street
+/// plus a capped count of aggressive actions on earlier streets. This
+/// makes the abstraction imperfect-recall (earlier-street bet SIZES are
+/// forgotten): standard in practice, but CFR's formal convergence
+/// guarantee no longer strictly applies. Real-play strength
+/// (scripts/ladder_l5_checkpoints.py) is the measure we trust.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InfoSetKey {
     pub bucket: Bucket,
     pub street: Street,
     pub raises_this_street: u8,
     pub facing_bet: bool,
-    /// Abstracted action history across ALL streets so far this hand
-    /// (not just the current street) -- distinguishes e.g. "checked flop
-    /// then faces a turn bet" from "called a flop raise then faces a
-    /// turn bet", which are different info sets even if `raises_this_
-    /// street`/`facing_bet` happen to match.
-    pub history: Vec<ActionAbstraction>,
+    /// Actions (both players) taken so far on the CURRENT street only.
+    pub street_actions: Vec<ActionAbstraction>,
+    /// Raises/all-ins on earlier streets, capped at PRIOR_RAISES_CAP.
+    pub prior_raises: u8,
 }
 
+impl InfoSetKey {
+    /// Builds a key from the flat, whole-hand action list the CFR
+    /// traversal carries, by replaying the same street-closing rule the
+    /// traversal uses (see cfr.rs apply_action_bookkeeping).
+    pub fn from_flat_history(
+        bucket: Bucket,
+        street: Street,
+        raises_this_street: u8,
+        facing_bet: bool,
+        history: &[ActionAbstraction],
+        safety_cap: u16,
+    ) -> Self {
+        let (street_actions, prior_raises) = compress_flat_history(history, safety_cap);
+        InfoSetKey { bucket, street, raises_this_street, facing_bet, street_actions, prior_raises }
+    }
+}
+
+/// Splits a flat whole-hand history into (current-street actions, capped
+/// count of earlier-street raises). A street closes on a CheckCall that
+/// isn't the street's first action, or when the per-street safety cap is
+/// reached -- identical to the rule in cfr.rs.
+pub fn compress_flat_history(
+    history: &[ActionAbstraction],
+    safety_cap: u16,
+) -> (Vec<ActionAbstraction>, u8) {
+    let mut current: Vec<ActionAbstraction> = Vec::new();
+    let mut prior_raises: u8 = 0;
+    for &action in history {
+        current.push(action);
+        let n = current.len() as u16;
+        let closes = (action == ActionAbstraction::CheckCall && n > 1) || n >= safety_cap;
+        if closes {
+            let raises = current
+                .iter()
+                .filter(|&&a| matches!(a, ActionAbstraction::Raise(_) | ActionAbstraction::AllIn))
+                .count() as u8;
+            prior_raises = prior_raises.saturating_add(raises).min(PRIOR_RAISES_CAP);
+            current.clear();
+        }
+    }
+    (current, prior_raises)
+}
 /// One node in the abstracted betting tree. A thin, explicit
 /// representation (rather than implicit recursion inside the CFR solver)
 /// so the tree can be inspected/tested independently of the solve
@@ -479,33 +528,73 @@ mod tests {
     // ---- InfoSetKey: distinct histories produce distinct keys ----
 
     #[test]
-    fn infoset_keys_with_different_histories_are_not_equal() {
-        let key_a = InfoSetKey {
+    fn infoset_keys_differing_in_street_actions_or_prior_raises_are_distinct() {
+        let base = InfoSetKey {
             bucket: 5,
             street: Street::Turn,
             raises_this_street: 0,
             facing_bet: true,
-            history: vec![ActionAbstraction::CheckCall],
+            street_actions: vec![ActionAbstraction::CheckCall],
+            prior_raises: 0,
         };
-        let key_b = InfoSetKey {
-            bucket: 5,
-            street: Street::Turn,
-            raises_this_street: 0,
-            facing_bet: true,
-            history: vec![
-                ActionAbstraction::Raise(PotFraction::Half),
-                ActionAbstraction::CheckCall,
-            ],
+        let other_actions = InfoSetKey {
+            street_actions: vec![ActionAbstraction::Raise(PotFraction::Half), ActionAbstraction::CheckCall],
+            ..base.clone()
         };
-        assert_ne!(key_a, key_b);
+        let other_prior = InfoSetKey { prior_raises: 2, ..base.clone() };
 
-        // Also confirm they hash differently (required for correct
-        // HashMap-keyed regret tables in the solver, built next message).
+        assert_ne!(base, other_actions);
+        assert_ne!(base, other_prior);
+
         let mut map: HashMap<InfoSetKey, u8> = HashMap::new();
-        map.insert(key_a.clone(), 1);
-        map.insert(key_b.clone(), 2);
-        assert_eq!(map.len(), 2);
-        assert_eq!(map[&key_a], 1);
-        assert_eq!(map[&key_b], 2);
+        map.insert(base.clone(), 1);
+        map.insert(other_actions.clone(), 2);
+        map.insert(other_prior.clone(), 3);
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn compress_drops_closed_streets_but_counts_their_raises() {
+        let h = vec![ActionAbstraction::Raise(PotFraction::Half), ActionAbstraction::CheckCall];
+        let (current, prior) = compress_flat_history(&h, 4);
+        assert!(current.is_empty(), "raise+call closes the street");
+        assert_eq!(prior, 1);
+    }
+
+    #[test]
+    fn compress_keeps_only_current_street_actions() {
+        let h = vec![
+            ActionAbstraction::CheckCall,
+            ActionAbstraction::CheckCall, // closes preflop
+            ActionAbstraction::Raise(PotFraction::Full),
+        ];
+        let (current, prior) = compress_flat_history(&h, 4);
+        assert_eq!(current, vec![ActionAbstraction::Raise(PotFraction::Full)]);
+        assert_eq!(prior, 0);
+    }
+
+    #[test]
+    fn compress_caps_prior_raises() {
+        let mut h = Vec::new();
+        for _ in 0..5 {
+            h.push(ActionAbstraction::Raise(PotFraction::Full));
+            h.push(ActionAbstraction::CheckCall);
+        }
+        let (current, prior) = compress_flat_history(&h, 4);
+        assert!(current.is_empty());
+        assert_eq!(prior, PRIOR_RAISES_CAP);
+    }
+
+    #[test]
+    fn compress_closes_a_street_at_the_safety_cap() {
+        let three = vec![ActionAbstraction::AllIn; 3];
+        let (current, prior) = compress_flat_history(&three, 4);
+        assert_eq!(current.len(), 3);
+        assert_eq!(prior, 0);
+
+        let four = vec![ActionAbstraction::AllIn; 4];
+        let (current, prior) = compress_flat_history(&four, 4);
+        assert!(current.is_empty());
+        assert_eq!(prior, PRIOR_RAISES_CAP);
     }
 }

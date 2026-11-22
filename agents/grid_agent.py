@@ -56,10 +56,21 @@ class GridAgent(Agent):
             self._math_agent = None  # L1/L2 use the stateless functions above
             
     def observe_hand_result(self, entry) -> None:
-        self._opponent_actions = []  # Section 4.4: fresh per hand within a match is NOT right --
-        # actually this resets per HAND; cross-hand memory for ML read-in is Sprint 9's
-        # opponent-memory object, which ml_engine.read_opponent does not yet consume
-        # (flagged below in the class docstring / Sprint 13 close-out notes).
+        # The ML read is within-hand by design: the LSTM was trained on
+        # within-hand action sequences, so only that buffer is reset here.
+        self._opponent_actions = []
+        # Cross-hand history goes to the inner L4 agent (the only math level
+        # that uses it). L5 deliberately does not take it (Section 4.2:
+        # "never adapts"; keeps GridAgent(5,1) identical to AlwaysCooperate).
+        math_agent = getattr(self, "_math_agent", None)
+        if math_agent is not None and hasattr(math_agent, "observe_hand_result"):
+            math_agent.observe_hand_result(entry)
+
+    def flush(self) -> None:
+        self._opponent_actions = []
+        math_agent = getattr(self, "_math_agent", None)
+        if math_agent is not None and hasattr(math_agent, "flush"):
+            math_agent.flush()
 
     def decide_action(self, state):
         if self.math_level in (1, 2):

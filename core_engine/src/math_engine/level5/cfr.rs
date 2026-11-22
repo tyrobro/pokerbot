@@ -308,6 +308,68 @@ pub struct TrainingTrace {
     pub lbr_exploitability_trace: Vec<f64>,
 }
 
+/// Read-only diagnostic (Sprint 15 follow-up, item #1).
+#[derive(Debug, Clone)]
+pub struct StreetStrategySummary {
+    pub street: Street,
+    pub info_sets: usize,
+    /// Info sets with total reach-weighted visit mass < 1.0. Arbitrary
+    /// threshold: a rough "barely visited" marker, not a statistical cutoff.
+    pub thin_info_sets: usize,
+    pub median_mass: f64,
+    /// Mean total-variation distance between each info set's average
+    /// strategy and uniform over its legal actions (0 = exactly uniform).
+    pub mean_tv_from_uniform: f64,
+    /// Same, weighted by visit mass.
+    pub mass_weighted_tv_from_uniform: f64,
+}
+
+impl CFRSolver {
+    pub fn strategy_summary(&self) -> Vec<StreetStrategySummary> {
+        let mut by_street: BTreeMap<Street, Vec<(f64, f64)>> = BTreeMap::new(); // (mass, tv)
+        for (key, entry) in &self.regrets {
+            let legal = ActionAbstraction::legal_at(
+                key.facing_bet,
+                key.raises_this_street,
+                self.config.max_raises_per_street,
+            );
+            let mass: f64 = legal.iter().map(|a| entry.strategy_sum.get(a).copied().unwrap_or(0.0)).sum();
+            let avg = entry.average_strategy(&legal);
+            let uniform = 1.0 / legal.len().max(1) as f64;
+            let tv = 0.5
+                * legal
+                    .iter()
+                    .map(|a| (avg.get(a).copied().unwrap_or(0.0) - uniform).abs())
+                    .sum::<f64>();
+            by_street.entry(key.street).or_default().push((mass, tv));
+        }
+
+        by_street
+            .into_iter()
+            .map(|(street, mut v)| {
+                let n = v.len();
+                let thin = v.iter().filter(|(m, _)| *m < 1.0).count();
+                let mean_tv = v.iter().map(|(_, t)| t).sum::<f64>() / n as f64;
+                let total_mass: f64 = v.iter().map(|(m, _)| m).sum();
+                let weighted_tv = if total_mass > 0.0 {
+                    v.iter().map(|(m, t)| m * t).sum::<f64>() / total_mass
+                } else {
+                    0.0
+                };
+                v.sort_by(|a, b| a.0.total_cmp(&b.0));
+                StreetStrategySummary {
+                    street,
+                    info_sets: n,
+                    thin_info_sets: thin,
+                    median_mass: v[n / 2].0,
+                    mean_tv_from_uniform: mean_tv,
+                    mass_weighted_tv_from_uniform: weighted_tv,
+                }
+            })
+            .collect()
+    }
+}
+
 impl CFRSolver {
     pub fn new(config: CFRConfig, seed: u64) -> Self {
         CFRSolver {
@@ -439,13 +501,7 @@ impl CFRSolver {
             Traverser::A => deal.bucket_a[street_index(street)],
             Traverser::B => deal.bucket_b[street_index(street)],
         };
-        let key = InfoSetKey {
-            bucket,
-            street,
-            raises_this_street,
-            facing_bet,
-            history: history.clone(),
-        };
+        let key = InfoSetKey::from_flat_history(bucket, street, raises_this_street, facing_bet, &history, SAFETY_CAP_PER_STREET);
 
         self.regrets
             .entry(key.clone())
@@ -803,13 +859,8 @@ impl CFRSolver {
                 Traverser::A => deal.bucket_a[street_index(street)],
                 Traverser::B => deal.bucket_b[street_index(street)],
             };
-            let key = InfoSetKey {
-                bucket,
-                street,
-                raises_this_street,
-                facing_bet,
-                history: history.clone(),
-            };
+            let key = InfoSetKey::from_flat_history(bucket, street, raises_this_street, facing_bet, &history, SAFETY_CAP_PER_STREET);
+
             let strategy = self.average_strategy_at(&key).unwrap_or_else(|| {
                 let n = legal.len().max(1) as f64;
                 legal.iter().map(|&a| (a, 1.0 / n)).collect()
@@ -1043,27 +1094,33 @@ mod tests {
     }
 
     #[test]
-    fn regret_trends_downward_over_training() {
-        // Larger iteration count + a noise tolerance, not strict `<`:
-        // the normalized-stack cap makes this abstracted game converge
-        // quickly, so after enough iterations the trace sits near a
-        // noise floor rather than still visibly descending. "Trends
-        // downward" (not strictly monotonic) allows for that.
+    fn average_regret_per_iteration_shrinks_over_training() {
+        // average_cumulative_regret() is mean |regret_sum|, a CUMULATIVE
+        // quantity: CFR only guarantees it grows sublinearly (~sqrt(T)),
+        // so the raw trace should RISE. What should shrink (~1/sqrt(T))
+        // is cumulative regret divided by T. The previous version of this
+        // test asserted the raw trace fell (then added a tolerance); it
+        // passed only because new, untouched info sets diluted the mean
+        // while the key space was exploding (Sprint 15 item #1).
         let mut solver = CFRSolver::new(test_config(), 4);
         let trace = solver.train(150, 0, &no_checkpoint());
 
-        let quarter = trace.regret_trace.len() / 4;
-        let first_quarter_avg: f64 =
-            trace.regret_trace[0..quarter].iter().sum::<f64>() / quarter as f64;
-        let last_quarter_avg: f64 = trace.regret_trace[trace.regret_trace.len() - quarter..]
+        let per_iter: Vec<f64> = trace
+            .regret_trace
             .iter()
-            .sum::<f64>()
-            / quarter as f64;
+            .enumerate()
+            .map(|(i, r)| r / (i + 1) as f64)
+            .collect();
+        let quarter = per_iter.len() / 4;
+        let first: f64 = per_iter[..quarter].iter().sum::<f64>() / quarter as f64;
+        let last: f64 = per_iter[per_iter.len() - quarter..].iter().sum::<f64>() / quarter as f64;
 
-        let tolerance = first_quarter_avg * 0.1;
+        // If raw regret grows like sqrt(T), last/first should be roughly
+        // 0.25-0.4 (my estimate from the observed 0.82 -> 2.17). 0.7 is
+        // deliberately loose, and there is no extra tolerance term.
         assert!(
-            last_quarter_avg <= first_quarter_avg + tolerance,
-            "regret trended upward beyond noise tolerance: first={first_quarter_avg}, last={last_quarter_avg}"
+            last < 0.7 * first,
+            "average regret per iteration did not shrink: first={first}, last={last}"
         );
     }
 
@@ -1177,5 +1234,47 @@ mod tests {
         assert!(actions_high
             .iter()
             .any(|a| matches!(a, ActionAbstraction::Raise(_))));
+    }
+
+        #[test]
+    fn info_set_count_saturates_instead_of_growing_with_iterations() {
+        // Regression test for Sprint 15 item #1. With the old whole-hand
+        // key, the count grew about linearly with iterations (doubling
+        // iterations roughly doubled it). With the compressed key it
+        // should flatten. 1.5x sits between "linear" (~2x) and
+        // "saturating" (hopefully ~1.1-1.3x); an estimate, not a measured value.
+        let mut solver = CFRSolver::new(test_config(), 21);
+        solver.train(100, 0, &no_checkpoint());
+        let after_100 = solver.info_set_count();
+        solver.train(100, 0, &no_checkpoint());
+        let after_200 = solver.info_set_count();
+        assert!(
+            after_200 * 2 <= after_100 * 3,
+            "info-set count still growing ~linearly: {after_100} at 100 iters -> {after_200} at 200"
+        );
+    }
+
+    #[test]
+    fn strategy_departs_from_uniform_on_every_street() {
+        // The old average_strategy_sums_to_one test passed on a uniform
+        // strategy, so it could not catch an untrained blueprint. Mass-
+        // weighted TV distance from uniform is the signal that matters
+        // (the unweighted/"thin" statistics are dominated by the
+        // reach-weighted tail of deep sequences and aren't asserted on).
+        // Reference: with the old key at 150 iterations the river's
+        // mass-weighted TV was 0.003 and the turn's 0.031. 0.05 is an estimate.
+        let mut solver = CFRSolver::new(test_config(), 22);
+        solver.train(150, 0, &no_checkpoint());
+        let summary = solver.strategy_summary();
+        assert_eq!(summary.len(), 4, "all four streets should have info sets");
+        for s in &summary {
+            assert!(
+                s.mass_weighted_tv_from_uniform > 0.05,
+                "{:?}: strategy is essentially uniform (mass-weighted TV {:.4}, {} info sets)",
+                s.street,
+                s.mass_weighted_tv_from_uniform,
+                s.info_sets
+            );
+        }
     }
 }

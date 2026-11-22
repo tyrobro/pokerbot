@@ -1,71 +1,42 @@
 //! recommend() for L5 (Section 4.1): turns a trained CFRSolver's average
 //! strategy into a RecommendedAction for a live decision.
 //!
-//! Three PRD-author-confirmed requirements, all enforced here:
-//!   1. Bucket config (num_buckets, bucketing_trials) is read DIRECTLY
-//!      from the trained CFRSolver's own config (`solver.config()`) --
-//!      never independently re-derived or passed a different config at
-//!      inference. This does NOT eliminate boundary noise near a bucket
-//!      edge (equity estimation is inherently Monte Carlo), but using
-//!      the SAME trials count as training is the system's existing
-//!      accepted approximation, stated explicitly rather than assumed
-//!      away.
-//!   2. recommend() samples EXCLUSIVELY from the solver's accumulated
-//!      average strategy (`CFRSolver::average_strategy_at`, backed by
-//!      strategy_sum) -- never the raw per-iteration regret-matching
-//!      strategy. Only the average strategy carries CFR's convergence
-//!      guarantee; sampling from current_strategy would silently produce
-//!      a non-equilibrium, exploitable agent. Tested explicitly below.
-//!   3. Unseen InfoSetKey fallback, never a panic (matches "no illegal
-//!      moves, ever," Section 3.3): first try the nearest visited bucket
-//!      at the same decision point; if nothing nearby was visited
-//!      either, fall back to L4's range-vs-range recommend() as a safety
-//!      net.
+//! PRD-author-confirmed requirements, all enforced here:
+//!   1. Bucket config is read from the trained CFRSolver's own config
+//!      (`solver.config()`), never re-derived at inference. Boundary
+//!      noise near a bucket edge remains (equity is Monte Carlo); using
+//!      the same trial count as training is the accepted approximation.
+//!   2. recommend() samples EXCLUSIVELY from the accumulated average
+//!      strategy (strategy_sum), never the raw per-iteration regret-
+//!      matching strategy. Tested explicitly below.
+//!   3. Unseen InfoSetKey fallback, never a panic: nearest visited bucket
+//!      at the same decision point, else L4's range-vs-range logic.
 //!
-//! Open structural gap found while implementing this (flagged, not
-//! silently resolved): L4's `ObservedActions` tracks the OPPONENT's
-//! actions only (by its own design), but CFR's InfoSetKey.history is a
-//! record of BOTH players' interleaved actions across the hand. It
-//! cannot reconstruct what CFR trained against. Resolved here by
-//! accepting a separate, explicit `HandActionLogEntry` log -- both
-//! players' actions, in order, for the CURRENT hand only -- rather than
-//! overloading the PRD-approved ObservedActions shape. This matches
-//! Section 4.3's own listed field ("full betting-action sequence for the
-//! CURRENT hand"), distinct from Section 4.4's opponent-history object
-//! that ObservedActions.match_history represents.
+//! Sprint 15 item #1: InfoSetKey now holds the CURRENT street's actions
+//! plus a capped count of earlier-street raises (see abstraction.rs),
+//! instead of the whole hand's action list. reconstruct_street_state
+//! builds exactly that from the live log's street tags.
 //!
-//! CALLER CONTRACT, STATED PRECISELY (not a generic "state-threading is
-//! future work" caveat -- this is a known, higher-severity failure mode
-//! than L4's analogous gap): an empty or incomplete `hand_log` does NOT
-//! degrade gracefully the way L4's empty ObservedActions does. L4's
-//! empty-input case is a designed, tested fallback (Section 4.4's
-//! opponent-memory gap, validated: `empty_observed_actions_means_no_narrowing`).
-//! Here, an incomplete hand_log makes `reconstruct_street_state` silently
-//! undercount `raises_this_street` (e.g. reporting 0 when real raises
-//! occurred), which produces a CONFIDENTLY WRONG InfoSetKey -- one that
-//! will often still successfully match a real trained entry, just the
-//! WRONG one, rather than tripping the unseen-key fallback chain (nearest
-//! bucket / L4 safety net) that only triggers when no entry matches at
-//! all. This is a silent correctness bug in the caller's hands, not a
-//! flagged degenerate case in this function's. Any caller that cannot
-//! supply the complete, accurate both-players action log for the current
-//! hand (e.g. the Sprint 7 Python bindings, which always pass an empty
-//! log -- see bindings/src/lib.rs and agents/math_agents.py) must be
-//! treated as producing an L5 agent whose InfoSetKey lookups are
-//! UNVERIFIED past the first action of each street, not merely
-//! "conservative" or "uninformed." Tracked explicitly as a named
-//! precondition for trusting any Sprint 9 calibration run that includes
-//! L5 -- do not fold this into the generic Monte-Carlo-seeding gap below.
+//! CALLER CONTRACT: an empty or incomplete `hand_log` does NOT degrade
+//! gracefully -- it silently undercounts raises and yields a confidently
+//! wrong key that may still match a real trained entry (unlike L4's
+//! designed empty-input fallback). Sprint 9 wired real action logs into
+//! the Python bindings, so live calls now carry the full log.
+//!
+//! Known training/live mismatch, NOT yet fixed: training does not model
+//! the blinds, so at the small blind's first preflop decision the log is
+//! empty, facing_bet reads false, and Fold is not a legal abstract
+//! action there. Fixing it requires modeling blinds in training, which
+//! depends on the stake-model decision.
+
 use super::abstraction::{
-    bucketing_equity_seeded, equity_to_bucket, ActionAbstraction, InfoSetKey,
+    bucketing_equity_seeded, equity_to_bucket, ActionAbstraction, InfoSetKey, PRIOR_RAISES_CAP,
 };
 use super::cfr::{sample_action, CFRSolver};
 use crate::betting::{ActionType, PotFraction};
 use crate::game::Street;
 use crate::math_engine::level3::MonteCarloConfig;
-use crate::math_engine::{
-    level4, ActionRecord, MathEngineState, ObservedActions, RecommendedAction,
-};
+use crate::math_engine::{level4, ActionRecord, MathEngineState, ObservedActions, RecommendedAction};
 use rand::rngs::StdRng;
 use std::collections::BTreeMap;
 
@@ -84,10 +55,9 @@ pub struct HandActionLogEntry {
 }
 
 /// Classifies an observed raise amount into the nearest abstracted
-/// PotFraction tier. Lossy (real raises are resolved through
-/// resolve_raise's rounding, Section 3.3, so they won't always land
-/// exactly on 25/50/75/100% of the pot) -- an explicit, named
-/// approximation, same spirit as the rest of this abstraction.
+/// PotFraction tier. Lossy (real raises go through resolve_raise's
+/// rounding, and a raise facing a bet includes the call portion), an
+/// explicit, named approximation.
 fn classify_fraction(amount: u64, pot_before: u64) -> PotFraction {
     let ratio = amount as f64 / (pot_before.max(1) as f64);
     let tiers = [
@@ -119,22 +89,24 @@ fn to_action_abstraction(record: &ActionRecord) -> ActionAbstraction {
     }
 }
 
-/// Reconstructs the abstracted full-hand history, plus the CURRENT
-/// street's raise count and facing-bet flag (these reset per street,
-/// same as training -- see cfr.rs's apply_action_bookkeeping).
+/// Builds the pieces of the compressed InfoSetKey from the live log:
+/// (current-street actions, capped earlier-street raise count,
+/// raises_this_street, facing_bet). Uses the log's real street tags
+/// rather than replaying a closing rule, since live play has no
+/// safety cap.
 fn reconstruct_street_state(
     log: &[HandActionLogEntry],
     current_street: Street,
-) -> (Vec<ActionAbstraction>, u8, bool) {
-    let mut history = Vec::new();
+) -> (Vec<ActionAbstraction>, u8, u8, bool) {
+    let mut street_actions = Vec::new();
+    let mut prior_raises = 0u8;
     let mut raises_this_street = 0u8;
     let mut facing_bet = false;
 
     for entry in log {
         let abstracted = to_action_abstraction(&entry.record);
-        history.push(abstracted);
-
         if entry.record.street == current_street {
+            street_actions.push(abstracted);
             match abstracted {
                 ActionAbstraction::Raise(_) | ActionAbstraction::AllIn => {
                     raises_this_street += 1;
@@ -143,34 +115,33 @@ fn reconstruct_street_state(
                 ActionAbstraction::CheckCall => facing_bet = false,
                 ActionAbstraction::Fold => {}
             }
+        } else if matches!(abstracted, ActionAbstraction::Raise(_) | ActionAbstraction::AllIn) {
+            prior_raises = prior_raises.saturating_add(1).min(PRIOR_RAISES_CAP);
         }
     }
 
-    (history, raises_this_street, facing_bet)
+    (street_actions, prior_raises, raises_this_street, facing_bet)
 }
 
-/// PRD requirement 3, step 1: searches outward from `bucket` (0, ±1, ±2,
-/// ...) for the nearest bucket at the SAME decision point the solver
-/// actually visited during training. `None` if nothing in the full
-/// bucket range was visited (triggers the L4 fallback).
+/// Fallback step 1: searches outward from `bucket` (0, +-1, +-2, ...) for
+/// the nearest bucket at the SAME decision point the solver visited.
+/// `None` if nothing in the bucket range was visited (triggers L4).
+#[allow(clippy::too_many_arguments)]
 fn nearest_visited_bucket(
     solver: &CFRSolver,
     bucket: u8,
     street: Street,
     raises_this_street: u8,
     facing_bet: bool,
-    history: &[ActionAbstraction],
+    street_actions: &[ActionAbstraction],
+    prior_raises: u8,
     num_buckets: u8,
 ) -> Option<BTreeMap<ActionAbstraction, f64>> {
     let n = num_buckets as i32;
     let b0 = bucket as i32;
 
     for radius in 0..n {
-        let candidates: Vec<i32> = if radius == 0 {
-            vec![b0]
-        } else {
-            vec![b0 - radius, b0 + radius]
-        };
+        let candidates: Vec<i32> = if radius == 0 { vec![b0] } else { vec![b0 - radius, b0 + radius] };
         for c in candidates {
             if c < 0 || c >= n {
                 continue;
@@ -180,7 +151,8 @@ fn nearest_visited_bucket(
                 street,
                 raises_this_street,
                 facing_bet,
-                history: history.to_vec(),
+                street_actions: street_actions.to_vec(),
+                prior_raises,
             };
             if let Some(strategy) = solver.average_strategy_at(&key) {
                 return Some(strategy);
@@ -195,12 +167,10 @@ fn action_abstraction_to_recommended(action: ActionAbstraction) -> RecommendedAc
         ActionAbstraction::Fold => RecommendedAction::Fold,
         ActionAbstraction::CheckCall => RecommendedAction::CheckOrCall,
         ActionAbstraction::Raise(frac) => RecommendedAction::Raise(frac),
-        // RecommendedAction has no AllIn variant (L1-L4 never produce one
-        // either -- the engine's own all-in override in resolve_raise,
-        // Section 3.3 step 4, is what actually turns a raise into an
-        // all-in when it exceeds the stack). Mapped to the closest
-        // existing variant, flagged rather than silently losing the
-        // distinction.
+        // RecommendedAction has no AllIn variant; the engine's own
+        // all-in override (Section 3.3 step 4) turns an oversized raise
+        // into an all-in. Mapped to a full-pot raise, flagged here
+        // rather than silently losing the distinction.
         ActionAbstraction::AllIn => RecommendedAction::Raise(PotFraction::Full),
     }
 }
@@ -216,13 +186,12 @@ pub fn recommend(
     l4_range: &level4::RangeConfig,
     l4_mc: &MonteCarloConfig,
 ) -> RecommendedAction {
-    // PRD requirement 1: read config from the trained blueprint itself.
     let config = solver.config();
 
     let equity = bucketing_equity_seeded(state.hole_cards, &state.board, &config.buckets, rng);
     let bucket = equity_to_bucket(equity, config.buckets.num_buckets);
 
-    let (history, raises_this_street, facing_bet) =
+    let (street_actions, prior_raises, raises_this_street, facing_bet) =
         reconstruct_street_state(hand_log, state.street);
 
     let key = InfoSetKey {
@@ -230,11 +199,12 @@ pub fn recommend(
         street: state.street,
         raises_this_street,
         facing_bet,
-        history: history.clone(),
+        street_actions: street_actions.clone(),
+        prior_raises,
     };
 
-    // PRD requirement 2: average_strategy_at is backed by strategy_sum
-    // (the accumulated average) -- never current_strategy.
+    // average_strategy_at is backed by strategy_sum (the accumulated
+    // average) -- never current_strategy.
     let strategy = solver.average_strategy_at(&key).or_else(|| {
         nearest_visited_bucket(
             solver,
@@ -242,18 +212,17 @@ pub fn recommend(
             state.street,
             raises_this_street,
             facing_bet,
-            &history,
+            &street_actions,
+            prior_raises,
             config.buckets.num_buckets,
         )
     });
 
     let Some(strategy) = strategy else {
-        // PRD requirement 3, step 2: L4 safety net -- never a panic.
         return level4::recommend(state, observed, l4_threshold, l4_range, l4_mc);
     };
 
-    let legal =
-        ActionAbstraction::legal_at(facing_bet, raises_this_street, config.max_raises_per_street);
+    let legal = ActionAbstraction::legal_at(facing_bet, raises_this_street, config.max_raises_per_street);
     let chosen = sample_action(&strategy, &legal, rng);
     action_abstraction_to_recommended(chosen)
 }
@@ -272,23 +241,26 @@ mod tests {
 
     fn test_config() -> CFRConfig {
         CFRConfig {
-            buckets: BucketConfig {
-                num_buckets: 6,
-                bucketing_trials: 50,
-            },
+            buckets: BucketConfig { num_buckets: 6, bucketing_trials: 50 },
             max_raises_per_street: 1,
         }
     }
 
-    // ---- PRD requirement 1: solver exposes its own training config ----
+    fn key(bucket: u8, street: Street, facing_bet: bool) -> InfoSetKey {
+        InfoSetKey {
+            bucket,
+            street,
+            raises_this_street: 0,
+            facing_bet,
+            street_actions: vec![],
+            prior_raises: 0,
+        }
+    }
 
     #[test]
     fn solver_exposes_its_own_training_config_for_recommend_to_reuse() {
         let config = CFRConfig {
-            buckets: BucketConfig {
-                num_buckets: 9,
-                bucketing_trials: 777,
-            },
+            buckets: BucketConfig { num_buckets: 9, bucketing_trials: 777 },
             max_raises_per_street: 2,
         };
         let solver = CFRSolver::new(config, 1);
@@ -296,45 +268,23 @@ mod tests {
         assert_eq!(solver.config().buckets.bucketing_trials, 777);
     }
 
-    // ---- PRD requirement 2: average strategy, never current strategy ----
-
     #[test]
     fn recommend_follows_average_strategy_not_current_regret_matching_strategy() {
         let mut solver = CFRSolver::new(test_config(), 1);
-        let key = InfoSetKey {
-            bucket: 3,
-            street: Street::Flop,
-            raises_this_street: 0,
-            facing_bet: true,
-            history: vec![],
-        };
-        // Craft regret_sum to heavily favor Fold; strategy_sum to
-        // heavily favor CheckCall -- deliberately divergent tables.
+        let k = key(3, Street::Flop, true);
+        // regret_sum favors Fold; strategy_sum favors CheckCall.
         solver.test_inject_entry(
-            key.clone(),
-            vec![
-                (ActionAbstraction::Fold, 100.0),
-                (ActionAbstraction::CheckCall, 0.0),
-            ],
-            vec![
-                (ActionAbstraction::Fold, 1.0),
-                (ActionAbstraction::CheckCall, 99.0),
-            ],
+            k.clone(),
+            vec![(ActionAbstraction::Fold, 100.0), (ActionAbstraction::CheckCall, 0.0)],
+            vec![(ActionAbstraction::Fold, 1.0), (ActionAbstraction::CheckCall, 99.0)],
         );
 
-        let avg = solver.average_strategy_at(&key).unwrap();
-        assert!(
-            avg[&ActionAbstraction::CheckCall] > 0.9,
-            "average strategy should follow strategy_sum"
-        );
+        let avg = solver.average_strategy_at(&k).unwrap();
+        assert!(avg[&ActionAbstraction::CheckCall] > 0.9);
 
-        let cur = solver.current_strategy_at(&key).unwrap();
-        assert!(
-            cur[&ActionAbstraction::Fold] > 0.9,
-            "current strategy should follow regret_sum -- proves the tables genuinely diverge"
-        );
+        let cur = solver.current_strategy_at(&k).unwrap();
+        assert!(cur[&ActionAbstraction::Fold] > 0.9, "tables must genuinely diverge");
 
-        // Sample many times from exactly what recommend() uses.
         let legal = vec![ActionAbstraction::Fold, ActionAbstraction::CheckCall];
         let mut rng = StdRng::seed_from_u64(99);
         let mut checkcall_count = 0;
@@ -343,44 +293,32 @@ mod tests {
                 checkcall_count += 1;
             }
         }
-        assert!(checkcall_count > 400, "recommend()'s sampling source should heavily favor CheckCall, matching strategy_sum, not the Fold-dominated regret_sum");
+        assert!(checkcall_count > 400);
     }
-
-    // ---- PRD requirement 3: unseen-key fallback, two steps ----
 
     #[test]
     fn nearest_visited_bucket_finds_adjacent_bucket_when_exact_is_unvisited() {
         let mut solver = CFRSolver::new(test_config(), 1);
-        let key_at_5 = InfoSetKey {
-            bucket: 5,
-            street: Street::Turn,
-            raises_this_street: 0,
-            facing_bet: false,
-            history: vec![],
-        };
         solver.test_inject_entry(
-            key_at_5,
+            key(5, Street::Turn, false),
             vec![(ActionAbstraction::CheckCall, 1.0)],
             vec![(ActionAbstraction::CheckCall, 1.0)],
         );
 
-        let found = nearest_visited_bucket(&solver, 4, Street::Turn, 0, false, &[], 10);
-        assert!(
-            found.is_some(),
-            "should find the bucket-5 entry when searching outward from bucket 4"
-        );
+        let found = nearest_visited_bucket(&solver, 4, Street::Turn, 0, false, &[], 0, 10);
+        assert!(found.is_some());
     }
 
     #[test]
     fn nearest_visited_bucket_returns_none_when_nothing_at_all_was_visited() {
         let solver = CFRSolver::new(test_config(), 1);
-        let found = nearest_visited_bucket(&solver, 4, Street::Turn, 0, false, &[], 10);
+        let found = nearest_visited_bucket(&solver, 4, Street::Turn, 0, false, &[], 0, 10);
         assert!(found.is_none());
     }
 
     #[test]
     fn recommend_falls_back_to_l4_when_no_info_sets_were_ever_visited() {
-        let solver = CFRSolver::new(test_config(), 1); // untrained, zero info sets
+        let solver = CFRSolver::new(test_config(), 1);
         let state = MathEngineState {
             hole_cards: [c(14, 0), c(14, 1)],
             board: vec![],
@@ -394,7 +332,6 @@ mod tests {
         let observed = ObservedActions::default();
         let mut rng = StdRng::seed_from_u64(5);
 
-        // Must not panic -- that's the actual point of this test.
         let result = recommend(
             &state,
             &[],
@@ -403,18 +340,13 @@ mod tests {
             &mut rng,
             &level4::ThresholdConfig::default(),
             &level4::RangeConfig::default(),
-            &MonteCarloConfig {
-                trials: 200,
-                seed: Some(1),
-            },
+            &MonteCarloConfig { trials: 200, seed: Some(1) },
         );
         assert!(matches!(
             result,
             RecommendedAction::Raise(_) | RecommendedAction::CheckOrCall | RecommendedAction::Fold
         ));
     }
-
-    // ---- supporting-logic unit tests ----
 
     #[test]
     fn classify_fraction_picks_nearest_tier() {
@@ -426,43 +358,42 @@ mod tests {
     }
 
     #[test]
-    fn reconstruct_street_state_resets_raise_count_at_street_boundary() {
+    fn reconstruct_separates_current_street_from_earlier_raises() {
         let log = vec![
             HandActionLogEntry {
                 actor: Actor::Opponent,
-                record: ActionRecord {
-                    street: Street::Preflop,
-                    action_type: ActionType::Raise,
-                    amount: 300,
-                    pot_size_at_time: 150,
-                },
+                record: ActionRecord { street: Street::Preflop, action_type: ActionType::Raise, amount: 300, pot_size_at_time: 150 },
             },
             HandActionLogEntry {
                 actor: Actor::Own,
-                record: ActionRecord {
-                    street: Street::Preflop,
-                    action_type: ActionType::Call,
-                    amount: 300,
-                    pot_size_at_time: 450,
-                },
+                record: ActionRecord { street: Street::Preflop, action_type: ActionType::Call, amount: 300, pot_size_at_time: 450 },
             },
             HandActionLogEntry {
                 actor: Actor::Opponent,
-                record: ActionRecord {
-                    street: Street::Flop,
-                    action_type: ActionType::Check,
-                    amount: 0,
-                    pot_size_at_time: 750,
-                },
+                record: ActionRecord { street: Street::Flop, action_type: ActionType::Check, amount: 0, pot_size_at_time: 750 },
             },
         ];
-        let (history, raises, facing_bet) = reconstruct_street_state(&log, Street::Flop);
-        assert_eq!(history.len(), 3);
-        assert_eq!(
-            raises, 0,
-            "preflop raise shouldn't count toward the flop's raises_this_street"
-        );
+        let (street_actions, prior_raises, raises_this_street, facing_bet) =
+            reconstruct_street_state(&log, Street::Flop);
+        assert_eq!(street_actions, vec![ActionAbstraction::CheckCall]);
+        assert_eq!(prior_raises, 1, "the preflop raise is remembered as a count");
+        assert_eq!(raises_this_street, 0);
         assert!(!facing_bet);
+    }
+
+    #[test]
+    fn reconstruct_caps_prior_raises() {
+        let mut log = Vec::new();
+        for street in [Street::Preflop, Street::Flop, Street::Turn] {
+            for _ in 0..3 {
+                log.push(HandActionLogEntry {
+                    actor: Actor::Opponent,
+                    record: ActionRecord { street, action_type: ActionType::Raise, amount: 100, pot_size_at_time: 100 },
+                });
+            }
+        }
+        let (_, prior_raises, _, _) = reconstruct_street_state(&log, Street::River);
+        assert_eq!(prior_raises, PRIOR_RAISES_CAP);
     }
 
     #[test]

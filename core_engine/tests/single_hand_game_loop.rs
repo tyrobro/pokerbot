@@ -163,3 +163,23 @@ fn hand_terminates_when_opponent_is_capped_all_in_and_other_player_keeps_raising
     let result = play_hand(&config, deck, &mut agent_a, &mut agent_b);
     assert_eq!(result.final_stack_a + result.final_stack_b, 100_300);
 }
+
+#[test]
+fn all_in_action_commits_the_whole_stack_not_a_pot_sized_raise() {
+    let config = HandConfig {
+        button: Player::A,
+        small_blind: 50,
+        big_blind: 100,
+        stack_a: 5_000,
+        stack_b: 100_000,
+    };
+    let deck = Deck::new_seeded(5);
+    let mut agent_a = |_: &HandView| Action { action_type: ActionType::AllIn, size: None };
+    let mut agent_b = always_check_call;
+
+    let result = play_hand(&config, deck, &mut agent_a, &mut agent_b);
+
+    assert_eq!(result.actions[0].action_type, ActionType::AllIn);
+    assert_eq!(result.actions[0].amount, 4_950); // 5,000 minus the 50 small blind
+    assert_eq!(result.final_stack_a + result.final_stack_b, 105_000);
+}

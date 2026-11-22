@@ -87,6 +87,8 @@ def factor_decomposition(leaderboard: pd.DataFrame) -> dict:
     plain numpy least-squares (dummy coding) to avoid adding a
     statsmodels dependency for one analysis."""
     grid_rows = leaderboard[leaderboard["agent_id"].apply(is_grid_agent)].copy()
+    if len(grid_rows) == 0:
+        return {"design_columns": [], "coefficients": [], "n_observations": 0}
     grid_rows["math_level"], grid_rows["ml_level"] = zip(*grid_rows["agent_id"].apply(grid_levels))
 
     y = grid_rows["sum_pairing_score"].values

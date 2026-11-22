@@ -159,7 +159,7 @@ fn aggression_frequency(observed: &ObservedActions) -> Option<f64> {
 
 /// How much of the weakest end of the range to exclude, given what's been
 /// observed. 0.0 = no narrowing (full uniform range, same as L3).
-fn exclude_percentile_for(observed: &ObservedActions, config: &RangeConfig) -> f64 {
+pub fn exclude_percentile_for(observed: &ObservedActions, config: &RangeConfig) -> f64 {
     if current_hand_has_opponent_raise(observed) {
         return config.tight_exclude_percentile;
     }

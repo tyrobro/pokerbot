@@ -26,11 +26,11 @@ use core_engine::game::{
 use core_engine::match_engine::{play_match, HandSummary, MatchConfig, MatchResult};
 use core_engine::math_engine::level3::MonteCarloConfig;
 use core_engine::math_engine::level5::{
-    Actor, BucketConfig, CFRConfig, CFRSolver, HandActionLogEntry, LbrConfig,
+    Actor, BucketConfig, CFRConfig, CFRSolver, HandActionLogEntry, LbrConfig, DeepSolver,
 };
 use core_engine::math_engine::{
     level1, level2, level3, level4, ActionRecord, MathEngineState as RustMathState,
-    ObservedActions, RecommendedAction,
+    ObservedActions, RecommendedAction, MatchHistoryEntry,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -473,13 +473,43 @@ fn build_observed_actions(view: &PyHandView) -> PyResult<ObservedActions> {
             street: parse_street(street_s)?,
             action_type: parse_action_type(action_s)?,
             amount: *amount,
-            pot_size_at_time: *pot_after,
+            pot_size_at_time: pot_after.saturating_sub(*amount),
         });
     }
     Ok(ObservedActions {
         current_hand_actions,
         match_history: Vec::new(),
     })
+}
+
+/// One completed earlier hand vs this opponent, as Python hands it over:
+/// (opponent actions [(street, action_type, amount, pot_before)],
+///  showdown_reached, self_won (None = split), self_stack_delta).
+type PyHistoryHand = (Vec<(String, String, u64, u64)>, bool, Option<bool>, i64);
+
+fn build_match_history(hands: Vec<PyHistoryHand>) -> PyResult<Vec<MatchHistoryEntry>> {
+    let mut out = Vec::with_capacity(hands.len());
+    for (actions, showdown_reached, self_won, self_stack_delta) in hands {
+        let mut records = Vec::with_capacity(actions.len());
+        for (street, action_type, amount, pot_before) in actions {
+            records.push(ActionRecord {
+                street: parse_street(&street)?,
+                action_type: parse_action_type(&action_type)?,
+                amount,
+                pot_size_at_time: pot_before,
+            });
+        }
+        out.push(MatchHistoryEntry {
+            actions: records,
+            // Hole cards are visible only in hands the agent lost (Section 4.4);
+            // L4's range logic does not use them, so they are not passed.
+            opponent_hole_cards: None,
+            showdown_reached,
+            opponent_won: self_won.map(|w| !w),
+            amount_won_or_lost: -self_stack_delta,
+        });
+    }
+    Ok(out)
 }
 
 /// Builds L5's full-hand (both players') action log from the live view's
@@ -501,7 +531,7 @@ fn build_hand_log(view: &PyHandView) -> PyResult<Vec<HandActionLogEntry>> {
                 street: parse_street(street_s)?,
                 action_type: parse_action_type(action_s)?,
                 amount: *amount,
-                pot_size_at_time: *pot_after,
+                pot_size_at_time: pot_after.saturating_sub(*amount),
             },
         });
     }
@@ -516,6 +546,7 @@ fn recommended_to_py(action: RecommendedAction) -> (String, Option<String>) {
             "RAISE".to_string(),
             Some(pot_fraction_to_str(frac).to_string()),
         ),
+        RecommendedAction::AllIn => ("ALL_IN".to_string(), None),
     }
 }
 
@@ -552,18 +583,36 @@ fn l3_recommend_py(view: PyHandView, seed: u64) -> PyResult<(String, Option<Stri
 /// Sprint 9: seeded, AND now reads real current-hand opponent actions
 /// via build_observed_actions (previously always ObservedActions::default()).
 #[pyfunction]
-fn l4_recommend_py(view: PyHandView, seed: u64) -> PyResult<(String, Option<String>)> {
+#[pyo3(signature = (view, seed, match_history = None))]
+fn l4_recommend_py(
+    view: PyHandView,
+    seed: u64,
+    match_history: Option<Vec<PyHistoryHand>>,
+) -> PyResult<(String, Option<String>)> {
     let state = py_state_to_rust(&view)?;
-    let observed = build_observed_actions(&view)?;
+    let mut observed = build_observed_actions(&view)?;
+    if let Some(hands) = match_history {
+        observed.match_history = build_match_history(hands)?;
+    }
     let threshold = level4::ThresholdConfig::default();
     let range = level4::RangeConfig::default();
-    let mc = MonteCarloConfig {
-        trials: 2000,
-        seed: Some(seed),
-    };
-    Ok(recommended_to_py(level4::recommend(
-        &state, &observed, &threshold, &range, &mc,
-    )))
+    let mc = MonteCarloConfig { trials: 2000, seed: Some(seed) };
+    Ok(recommended_to_py(level4::recommend(&state, &observed, &threshold, &range, &mc)))
+}
+
+/// Test hook: the opponent-range exclusion L4 would apply for this state
+/// and history (0.0 = no narrowing).
+#[pyfunction]
+#[pyo3(signature = (view, match_history = None))]
+fn l4_exclude_percentile_py(
+    view: PyHandView,
+    match_history: Option<Vec<PyHistoryHand>>,
+) -> PyResult<f64> {
+    let mut observed = build_observed_actions(&view)?;
+    if let Some(hands) = match_history {
+        observed.match_history = build_match_history(hands)?;
+    }
+    Ok(level4::exclude_percentile_for(&observed, &level4::RangeConfig::default()))
 }
 
 #[pyfunction]
@@ -579,6 +628,25 @@ struct PyCFRSolver {
 
 #[pymethods]
 impl PyCFRSolver {
+        /// Diagnostic (Sprint 15 follow-up, item #1): trains THIS already-
+    /// constructed solver for `more_iterations` more rounds, returns
+    /// the regret + LBR traces. INSTANCE method, not static -- avoids
+    /// any possibility of static-method keyword-argument mis-binding,
+    /// and reuses the EXACT same __init__ construction path every other
+    /// PyCFRSolver use already goes through (no separate, parallel
+    /// config-building code to drift from the tested path).
+    #[pyo3(signature = (more_iterations, checkpoint_every, lbr_sample_deals))]
+    fn train_and_trace(
+        &mut self,
+        more_iterations: u32,
+        checkpoint_every: u32,
+        lbr_sample_deals: u32,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let lbr_config = LbrConfig { sample_deals: lbr_sample_deals };
+        let trace = self.inner.train(more_iterations, checkpoint_every, &lbr_config);
+        (trace.regret_trace, trace.lbr_exploitability_trace)
+    }
+    
     #[new]
     #[pyo3(signature = (num_buckets = 6, bucketing_trials = 50, max_raises_per_street = 1, seed = 1, train_iterations = 50))]
     fn new(
@@ -598,6 +666,23 @@ impl PyCFRSolver {
         let mut inner = CFRSolver::new(config, seed);
         inner.train(train_iterations, 0, &LbrConfig::default());
         PyCFRSolver { inner }
+    }
+
+    fn strategy_summary(&self) -> Vec<(String, usize, usize, f64, f64, f64)> {
+        self.inner
+            .strategy_summary()
+            .into_iter()
+            .map(|s| {
+                (
+                    street_to_str(s.street).to_string(),
+                    s.info_sets,
+                    s.thin_info_sets,
+                    s.median_mass,
+                    s.mean_tv_from_uniform,
+                    s.mass_weighted_tv_from_uniform,
+                )
+            })
+            .collect()
     }
 
     /// Sprint 9: `seed` is now required (threaded from Python), and
@@ -640,6 +725,71 @@ impl PyCFRSolver {
     }
 }
 
+#[pyclass]
+struct PyDeepSolver {
+    inner: DeepSolver,
+}
+
+#[pymethods]
+impl PyDeepSolver {
+    #[new]
+    #[pyo3(signature = (
+        num_buckets = 10, bucketing_trials = 50, max_raises_per_street = 2, seed = 1,
+        train_iterations = 500, min_depth_bb = 4.0, max_depth_bb = 1000.0,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        num_buckets: u8,
+        bucketing_trials: u32,
+        max_raises_per_street: u8,
+        seed: u64,
+        train_iterations: u32,
+        min_depth_bb: f64,
+        max_depth_bb: f64,
+    ) -> PyResult<Self> {
+        if !(min_depth_bb >= 2.0 && max_depth_bb >= min_depth_bb) {
+            return Err(PyValueError::new_err("need 2 <= min_depth_bb <= max_depth_bb"));
+        }
+        let config = CFRConfig { buckets: BucketConfig { num_buckets, bucketing_trials }, max_raises_per_street };
+        let mut inner = DeepSolver::new(config, seed, (min_depth_bb, max_depth_bb));
+        inner.train(train_iterations);
+        Ok(PyDeepSolver { inner })
+    }
+
+    fn train_more(&mut self, iterations: u32) {
+        self.inner.train(iterations);
+    }
+
+    fn recommend(&self, view: PyHandView, seed: u64) -> PyResult<(String, Option<String>)> {
+        let state = py_state_to_rust(&view)?;
+        let observed = build_observed_actions(&view)?;
+        let hand_log = build_hand_log(&view)?;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let fallback = MonteCarloConfig { trials: 2000, seed: Some(seed.wrapping_add(1)) };
+        let action = self.inner.recommend(
+            &state, &hand_log, &observed, &mut rng,
+            &level4::ThresholdConfig::default(), &level4::RangeConfig::default(), &fallback,
+        );
+        Ok(recommended_to_py(action))
+    }
+
+    fn strategy_summary(&self) -> Vec<(String, usize, usize, f64)> {
+        self.inner
+            .strategy_summary()
+            .into_iter()
+            .map(|s| (street_to_str(s.street).to_string(), s.info_sets, s.trained_info_sets, s.mass_weighted_tv_from_uniform))
+            .collect()
+    }
+
+    fn lookup_counts(&self) -> (u64, u64, u64) {
+        self.inner.lookup_counts()
+    }
+
+    fn info_set_count(&self) -> usize {
+        self.inner.info_set_count()
+    }
+}
+
 #[pymodule]
 fn pokerbot_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyHandView>()?;
@@ -652,5 +802,7 @@ fn pokerbot_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(l3_recommend_py, m)?)?;
     m.add_function(wrap_pyfunction!(l4_recommend_py, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_hand_strength_percentile_py, m)?)?;
+        m.add_function(wrap_pyfunction!(l4_exclude_percentile_py, m)?)?;
+    m.add_class::<PyDeepSolver>()?;
     Ok(())
 }

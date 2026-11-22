@@ -6,7 +6,7 @@
 //! comment). Uncalled-excess settlement is handled uniformly by
 //! `settle_uncalled_excess`, used by both fold and showdown resolution.
 
-use crate::betting::{resolve_raise, ActionType, PotFraction};
+use crate::betting::{resolve_raise, ActionType, PotFraction, ResolvedAmount};
 use crate::card::{Card, Deck};
 use crate::hand_eval::evaluate_hand;
 
@@ -478,13 +478,21 @@ pub fn play_hand(
                     }
                     ActionType::Raise | ActionType::AllIn => {
                         let fraction = action.size.unwrap_or(PotFraction::Full);
-                        let resolved = resolve_raise(
-                            fraction,
-                            pot_before_action,
-                            bet_to_call,
-                            last_raise_increment,
-                            acting_stack,
-                        );
+                        let resolved = if action.action_type == ActionType::AllIn {
+                            // Sprint 15 fix: ALL_IN used to share this arm with RAISE and
+                            // resolve as a full-pot raise clamped to the stack, so it was
+                            // not a shove unless that raise happened to exceed the stack.
+                            // It now commits the whole remaining stack.
+                            ResolvedAmount { amount: acting_stack, is_all_in: true }
+                        } else {
+                            resolve_raise(
+                                fraction,
+                                pot_before_action,
+                                bet_to_call,
+                                last_raise_increment,
+                                acting_stack,
+                            )
+                        };
                         let delta = resolved.amount;
 
                         let min_total_for_full_raise = bet_to_call + last_raise_increment;

@@ -16,6 +16,7 @@ pub enum RecommendedAction {
     Fold,
     CheckOrCall,
     Raise(PotFraction),
+    AllIn,
 }
 
 #[derive(Debug, Clone)]

@@ -8,7 +8,7 @@ have no RNG anywhere.
 
 import pokerbot_core
 from agents.base import Action, ActionType, Agent, PotFraction
-
+from agents.opponent_history import OpponentHistoryMixin
 
 def _translate(kind: str, size, bet_to_call: int) -> Action:
     if kind == "FOLD":
@@ -19,6 +19,8 @@ def _translate(kind: str, size, bet_to_call: int) -> Action:
         return Action(action_type=ActionType.CALL)
     if kind == "RAISE":
         return Action(action_type=ActionType.RAISE, size=PotFraction(size))
+    if kind == "ALL_IN":
+        return Action(action_type=ActionType.ALL_IN)
     raise ValueError(f"unknown recommendation kind {kind!r}")
 
 
@@ -51,15 +53,20 @@ class MathLevel3Agent(Agent):
         return _translate(kind, size, state.bet_to_call)
 
 
-class MathLevel4Agent(Agent):
-    """Range-vs-range equity, now reading real current-hand opponent
-    actions (Sprint 9). Reproducible given the same `seed`."""
+class MathLevel4Agent(OpponentHistoryMixin, Agent):
+    """Range-vs-range equity, now with cross-hand match history (Section
+    4.4) in addition to current-hand actions. `use_history=False` is the
+    pre-fix behaviour, kept for ablation. Reproducible given the same
+    `seed`."""
 
-    def __init__(self, seed: int = 1):
+    def __init__(self, seed: int = 1, use_history: bool = True):
         self._next_seed = seed
+        self._use_history = use_history
+        self._init_history()
 
     def decide_action(self, state) -> Action:
-        kind, size = pokerbot_core.l4_recommend_py(state, self._next_seed)
+        history = self._history_payload if self._use_history else None
+        kind, size = pokerbot_core.l4_recommend_py(state, self._next_seed, history)
         self._next_seed += 1
         return _translate(kind, size, state.bet_to_call)
 

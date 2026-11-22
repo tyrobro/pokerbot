@@ -238,24 +238,25 @@ def build_dashboard_html(pairings_summary_path: str, output_path: str, leaderboa
     )
     parts.append(sharpe_table.to_html(full_html=False, include_plotlyjs=False))
 
-    parts.append("<h2>Factor Decomposition: Math Level vs. ML Level</h2>")
-    parts.append(
-        '<p class="howto">OLS regression of sum_pairing_score on math_level and ml_level '
-        "(dummy-coded, level 1 as baseline for each), fit on the 25 GridAgent rows only. "
-        "Isolates each factor's marginal effect independent of the other -- the leaderboard "
-        "alone entangles them. Coefficients are the estimated effect, in sum_pairing_score "
-        "units, of moving from level 1 to that level on that factor, holding the other factor "
-        "fixed.</p>"
-    )
-    coef_rows = "".join(
-        f"<tr><td>{col}</td><td>{coef:.3f}</td></tr>"
-        for col, coef in zip(factor_result["design_columns"], factor_result["coefficients"])
-    )
-    parts.append(
-        f"<table border='1' cellpadding='6' style='border-collapse:collapse'>"
-        f"<tr><th>Term</th><th>Coefficient</th></tr>{coef_rows}</table>"
-        f"<p>(n={factor_result['n_observations']} grid agents)</p>"
-    )
+    if factor_result["n_observations"] > 0:
+        parts.append("<h2>Factor Decomposition: Math Level vs. ML Level</h2>")
+        parts.append(
+            '<p class="howto">OLS regression of sum_pairing_score on math_level and ml_level '
+            "(dummy-coded, level 1 as baseline for each), fit on the 25 GridAgent rows only. "
+            "Isolates each factor's marginal effect independent of the other -- the leaderboard "
+            "alone entangles them. Coefficients are the estimated effect, in sum_pairing_score "
+            "units, of moving from level 1 to that level on that factor, holding the other factor "
+            "fixed.</p>"
+        )
+        coef_rows = "".join(
+            f"<tr><td>{col}</td><td>{coef:.3f}</td></tr>"
+            for col, coef in zip(factor_result["design_columns"], factor_result["coefficients"])
+        )
+        parts.append(
+            f"<table border='1' cellpadding='6' style='border-collapse:collapse'>"
+            f"<tr><th>Term</th><th>Coefficient</th></tr>{coef_rows}</table>"
+            f"<p>(n={factor_result['n_observations']} grid agents)</p>"
+        )
 
     if per_hand is not None:
         parts.append("<h2>Score per Hand</h2>")

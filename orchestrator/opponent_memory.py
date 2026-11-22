@@ -13,7 +13,8 @@ def build_hand_history_entries(hand_result: dict):
     actions_for_a = []  # B's actions, as seen by A
     actions_for_b = []  # A's actions, as seen by B
     for action, pot_after in zip(hand_result["actions"], hand_result["pot_progression"]):
-        record = ActionRecord(action["street"], action["action_type"], action["amount"], pot_after)
+        pot_before = max(pot_after - action["amount"], 0)
+        record = ActionRecord(action["street"], action["action_type"], action["amount"], pot_before)
         if action["player"] == "A":
             actions_for_b.append(record)
         else:

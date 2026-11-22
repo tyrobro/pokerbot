@@ -21,6 +21,8 @@
 pub mod abstraction;
 pub mod cfr;
 pub mod recommend;
+pub mod deep;
+pub use deep::DeepSolver;
 
 pub use abstraction::{
     ActionAbstraction, BettingNode, BucketConfig, CFRConfig, InfoSetKey, StreetBuckets,
