@@ -139,20 +139,25 @@ pub fn recommend(
     threshold_config: &ThresholdConfig,
     mc_config: &MonteCarloConfig,
 ) -> RecommendedAction {
+    recommend_capped(state, threshold_config, mc_config, false)
+}
+
+pub fn recommend_capped(
+    state: &MathEngineState,
+    threshold_config: &ThresholdConfig,
+    mc_config: &MonteCarloConfig,
+    facing_raise: bool,
+) -> RecommendedAction {
     let equity = estimate_equity(state, mc_config);
 
-    if equity >= threshold_config.raise_above_equity {
+    if equity >= threshold_config.raise_above_equity && !facing_raise {
         return RecommendedAction::Raise(threshold_config.raise_size);
     }
-
     if state.bet_to_call == 0 {
         return RecommendedAction::CheckOrCall;
     }
-
     let pot_after_call = state.pot_size.saturating_add(state.bet_to_call);
-    let req_equity = required_equity(state.bet_to_call, pot_after_call);
-
-    if equity >= req_equity {
+    if equity >= required_equity(state.bet_to_call, pot_after_call) {
         RecommendedAction::CheckOrCall
     } else {
         RecommendedAction::Fold
@@ -194,6 +199,15 @@ mod tests {
         assert!(!remaining.contains(&c(14, 1)));
         assert!(!remaining.contains(&c(2, 2)));
         assert!(!remaining.contains(&c(5, 3)));
+    }
+
+   #[test]
+    fn facing_a_raise_aces_call_instead_of_re_raising() {
+        let state = preflop_state([c(14, 0), c(14, 1)], 150, 100);
+        let mc = MonteCarloConfig { trials: 1_000, seed: Some(9) };
+        let threshold = ThresholdConfig { raise_above_equity: 0.05, raise_size: PotFraction::Half };
+        assert_eq!(recommend_capped(&state, &threshold, &mc, false), RecommendedAction::Raise(PotFraction::Half));
+        assert_eq!(recommend_capped(&state, &threshold, &mc, true), RecommendedAction::CheckOrCall);
     }
 
     // ---- equity estimate: sane bounds, reproducibility ----

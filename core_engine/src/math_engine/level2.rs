@@ -42,25 +42,24 @@ fn required_equity(amount_to_call: u64, pot_after_call: u64) -> f64 {
 /// unchanged for the raise branch; pot-odds reasoning widens the
 /// fold/call boundary only.
 pub fn recommend(state: &MathEngineState, config: &ThresholdConfig) -> RecommendedAction {
+    recommend_capped(state, config, false)
+}
+
+pub fn recommend_capped(
+    state: &MathEngineState,
+    config: &ThresholdConfig,
+    facing_raise: bool,
+) -> RecommendedAction {
     let percentile = level1::hand_strength_percentile_pub(state);
 
-    if percentile >= config.raise_above_percentile {
-        // Unchanged from L1 -- pot odds never touch the raise threshold.
+    if percentile >= config.raise_above_percentile && !facing_raise {
         return RecommendedAction::Raise(config.raise_size);
     }
-
     if state.bet_to_call == 0 {
-        // Nothing to call, so there's no pot-odds question to ask --
-        // same as L1's fallback.
         return RecommendedAction::CheckOrCall;
     }
-
     let pac = pot_after_call(state.pot_size, state.bet_to_call);
-    let req_equity = required_equity(state.bet_to_call, pac);
-
-    if percentile >= req_equity {
-        // Pot-odds widening: a hand L1 might have folded is profitable
-        // enough to call given the price being offered.
+    if percentile >= required_equity(state.bet_to_call, pac) {
         RecommendedAction::CheckOrCall
     } else {
         RecommendedAction::Fold
@@ -103,6 +102,14 @@ mod tests {
     }
 
     #[test]
+    fn facing_a_raise_a_premium_hand_calls_instead_of_re_raising() {
+        let config = ThresholdConfig::default();
+        let state = state_with([c(14, 0), c(14, 1)], 150, 100);
+        assert_eq!(recommend_capped(&state, &config, false), RecommendedAction::Raise(config.raise_size));
+        assert_eq!(recommend_capped(&state, &config, true), RecommendedAction::CheckOrCall);
+    }
+
+    #[test]
     fn required_equity_is_zero_with_nothing_to_call() {
         assert_eq!(required_equity(0, 500), 0.0);
     }
@@ -135,39 +142,33 @@ mod tests {
         );
     }
 
-    // ---- the actual new behavior: pot-odds widening fold -> call ----
+        fn pct(hole: [Card; 2]) -> f64 {
+        level1::preflop_percentile(hole)
+    }
 
     #[test]
     fn weak_hand_folds_under_l1_but_calls_under_l2_with_great_pot_odds() {
-        // 72o: percentile 0.0 (see level1.rs test comment for the score
-        // derivation). Facing a tiny bet into a massive pot gives a tiny
-        // required_equity, well under even a percentile of 0.0 won't
-        // clear -- so pick a hand with SOME percentile instead: use a
-        // weak-but-not-zero hand so the widening is demonstrable.
-        // 93o: hi=9 -> 4.5, not suited, gap=(9-3-1)=5 -> deduct 5,
-        // gap>1 so no bonus -> score=max(0, 4.5-5)=0 -> percentile 0.0.
-        // Pure 0.0-percentile hands can never clear pot odds (required
-        // equity is always > 0 whenever there's a real bet to call), so
-        // this specific scenario is intentionally a NO-WIDEN case:
+        // 93o has Chen score 0, which on the real percentile scale is the
+        // mid-rank of the whole zero-score class: above 0, below the fold cutoff.
         let config = ThresholdConfig::default();
-        let zero_percentile_state = state_with([c(9, 0), c(3, 1)], 10_000, 1);
-        assert_eq!(
-            recommend(&zero_percentile_state, &config),
-            RecommendedAction::Fold
-        );
+        let hole = [c(9, 0), c(3, 1)];
+        let p = pct(hole);
+        // pot 10_000, bet 1 -> required equity = 1/10_001 ~ 0.0001
+        let state = state_with(hole, 10_000, 1);
+        assert!(p > 0.001 && p < config.fold_below_percentile, "93o percentile {p}");
+
+        assert_eq!(level1::recommend(&state, &config), RecommendedAction::Fold);
+        assert_eq!(recommend(&state, &config), RecommendedAction::CheckOrCall);
     }
 
     #[test]
     fn hand_below_fold_cutoff_but_above_required_equity_calls() {
-        // KQo: hi=14 -> 10.0, not suited, gap=(14-12-1)=1 -> deduct 1,
-        // hi=14 not <12 so no straight bonus -> score=9.0 -> percentile 0.45.
-        // Below default fold_below_percentile (0.50) -> L1 would fold.
-        // Facing a tiny bet into a large pot: pot_size=10_000,
-        // bet_to_call=100 -> pot_after_call=10_100,
-        // required_equity=100/10_100=0.0099 -- well under 0.45 ->
-        // pot odds say CALL even though L1's percentile is in fold range.
         let config = ThresholdConfig::default();
-        let state = state_with([c(14, 0), c(12, 1)], 10_000, 100);
+        let hole = [c(7, 0), c(2, 1)]; // 72o
+        let p = pct(hole);
+        // pot 10_000, bet 100 -> required equity = 100/10_100 ~ 0.0099
+        let state = state_with(hole, 10_000, 100);
+        assert!(p > 0.02 && p < config.fold_below_percentile, "72o percentile {p}");
 
         assert_eq!(level1::recommend(&state, &config), RecommendedAction::Fold);
         assert_eq!(recommend(&state, &config), RecommendedAction::CheckOrCall);
@@ -175,13 +176,12 @@ mod tests {
 
     #[test]
     fn hand_below_fold_cutoff_and_below_required_equity_still_folds() {
-        // Same KQo hand (percentile 0.45), but now facing a bet so large
-        // relative to the pot that required_equity exceeds 0.45 -> pot
-        // odds do NOT bail this hand out, L2 folds same as L1.
         let config = ThresholdConfig::default();
-        // pot_size=100, bet_to_call=1000 -> pot_after_call=1100,
-        // required_equity=1000/1100=0.909 >> 0.45.
-        let state = state_with([c(14, 0), c(12, 1)], 100, 1_000);
+        let hole = [c(7, 0), c(2, 1)]; // 72o
+        let p = pct(hole);
+        // pot 100, bet 1_000 -> required equity = 1000/1100 ~ 0.909
+        let state = state_with(hole, 100, 1_000);
+        assert!(p < 0.9, "72o percentile {p}");
 
         assert_eq!(level1::recommend(&state, &config), RecommendedAction::Fold);
         assert_eq!(recommend(&state, &config), RecommendedAction::Fold);

@@ -152,6 +152,13 @@ fn pot_fraction_to_str(frac: RustPotFraction) -> &'static str {
     }
 }
 
+/// True if any RAISE/ALL_IN has already been logged on the current street.
+fn facing_raise_this_street(view: &PyHandView) -> bool {
+    view.actions_so_far.iter().any(|(street, _player, action_type, _amount, _pot)| {
+        street == &view.street && (action_type == "RAISE" || action_type == "ALL_IN")
+    })
+}
+
 fn view_to_py(view: &RustHandView, own_player: Player) -> PyHandView {
     let actions_so_far = view
         .actions_so_far
@@ -550,18 +557,57 @@ fn recommended_to_py(action: RecommendedAction) -> (String, Option<String>) {
     }
 }
 
+fn parse_fraction_str(s: &str) -> PyResult<RustPotFraction> {
+    match s {
+        "QUARTER" => Ok(RustPotFraction::Quarter),
+        "HALF" => Ok(RustPotFraction::Half),
+        "THREE_QUARTER" => Ok(RustPotFraction::ThreeQuarter),
+        "FULL" => Ok(RustPotFraction::Full),
+        other => Err(PyValueError::new_err(format!("unknown pot fraction {other}"))),
+    }
+}
+
+fn l1_config(raise_above: f64, fold_below: f64, raise_size: &str) -> PyResult<level1::ThresholdConfig> {
+    if !(0.0..=1.0).contains(&raise_above) || !(0.0..=1.0).contains(&fold_below) || fold_below > raise_above {
+        return Err(PyValueError::new_err("need 0 <= fold_below <= raise_above <= 1"));
+    }
+    Ok(level1::ThresholdConfig {
+        raise_above_percentile: raise_above,
+        raise_size: parse_fraction_str(raise_size)?,
+        fold_below_percentile: fold_below,
+    })
+}
+
+#[pyfunction]
+fn l1_recommend_cfg_py(
+    view: PyHandView, raise_above: f64, fold_below: f64, raise_size: &str,
+) -> PyResult<(String, Option<String>)> {
+    let state = py_state_to_rust(&view)?;
+    let config = l1_config(raise_above, fold_below, raise_size)?;
+    Ok(recommended_to_py(level1::recommend_capped(&state, &config, facing_raise_this_street(&view))))
+}
+
+#[pyfunction]
+fn l2_recommend_cfg_py(
+    view: PyHandView, raise_above: f64, fold_below: f64, raise_size: &str,
+) -> PyResult<(String, Option<String>)> {
+    let state = py_state_to_rust(&view)?;
+    let config = l1_config(raise_above, fold_below, raise_size)?;
+    Ok(recommended_to_py(level2::recommend_capped(&state, &config, facing_raise_this_street(&view))))
+}
+
 #[pyfunction]
 fn l1_recommend_py(view: PyHandView) -> PyResult<(String, Option<String>)> {
     let state = py_state_to_rust(&view)?;
     let config = level1::ThresholdConfig::default();
-    Ok(recommended_to_py(level1::recommend(&state, &config)))
+    Ok(recommended_to_py(level1::recommend_capped(&state, &config, facing_raise_this_street(&view))))
 }
 
 #[pyfunction]
 fn l2_recommend_py(view: PyHandView) -> PyResult<(String, Option<String>)> {
     let state = py_state_to_rust(&view)?;
     let config = level2::ThresholdConfig::default();
-    Ok(recommended_to_py(level2::recommend(&state, &config)))
+    Ok(recommended_to_py(level2::recommend_capped(&state, &config, facing_raise_this_street(&view))))
 }
 
 /// Sprint 9: now takes an explicit `seed` -- threaded from Python's
@@ -575,9 +621,7 @@ fn l3_recommend_py(view: PyHandView, seed: u64) -> PyResult<(String, Option<Stri
         trials: 2000,
         seed: Some(seed),
     };
-    Ok(recommended_to_py(level3::recommend(
-        &state, &threshold, &mc,
-    )))
+    Ok(recommended_to_py(level3::recommend_capped(&state, &threshold, &mc, facing_raise_this_street(&view))))
 }
 
 /// Sprint 9: seeded, AND now reads real current-hand opponent actions
@@ -802,7 +846,9 @@ fn pokerbot_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(l3_recommend_py, m)?)?;
     m.add_function(wrap_pyfunction!(l4_recommend_py, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_hand_strength_percentile_py, m)?)?;
-        m.add_function(wrap_pyfunction!(l4_exclude_percentile_py, m)?)?;
+    m.add_function(wrap_pyfunction!(l4_exclude_percentile_py, m)?)?;
+        m.add_function(wrap_pyfunction!(l1_recommend_cfg_py, m)?)?;
+    m.add_function(wrap_pyfunction!(l2_recommend_cfg_py, m)?)?;
     m.add_class::<PyDeepSolver>()?;
     Ok(())
 }

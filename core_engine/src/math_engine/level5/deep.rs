@@ -216,7 +216,8 @@ impl Node {
     fn facing_bet(&self) -> bool {
         self.to_call() > EPS
     }
-
+    
+    #[cfg(test)]
     fn can_raise(&self) -> bool {
         self.street_actions.last() != Some(&ActionAbstraction::AllIn)
     }
