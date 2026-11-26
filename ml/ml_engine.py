@@ -11,23 +11,24 @@ from ml.rule_based import MLLevel1, MLLevel2
 
 
 class MLLevelLSTM:
-    """ML levels 3-5: wraps an exported ONNX model (ml/onnx/level{k}.onnx,
-    Sprint 12's curriculum output)."""
+    """ML levels 3-5: wraps an exported ONNX model. Takes the FULL current-hand
+    action sequence (both players, in order) with each entry's own pot_before,
+    matching how the model was trained (ml/features.py)."""
+
+    uses_full_hand = True
 
     def __init__(self, onnx_path: str):
         self.session = ort.InferenceSession(onnx_path)
 
-    def read_opponent(self, opponent_actions: list) -> tuple:
-        if not opponent_actions:
+    def read_opponent(self, sequence: list) -> tuple:
+        if not sequence:
             return 0.0, 0.0  # no history yet -> no signal, no confidence
-        pot_before = opponent_actions[0].get("pot_before", 1.0)
-        vecs = [encode_action(a, pot_before) for a in opponent_actions]
+        vecs = [encode_action(a, a.get("pot_before", 1.0)) for a in sequence]
         x = np.array([vecs], dtype=np.float32)  # (1, seq_len, FEATURE_DIM)
         logits = self.session.run(None, {"opponent_action_sequence": x})[0][0]
         probs = np.exp(logits - logits.max())
         probs = probs / probs.sum()
         return ml_distribution_to_exploit_signal(probs.tolist())
-
 
 def build_ml_engine(level: int, onnx_dir: str = "ml/onnx"):
     if level == 1:

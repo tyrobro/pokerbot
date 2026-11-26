@@ -12,6 +12,7 @@ multiprocessing constraint as Sprint 11).
 
 import itertools
 import multiprocessing
+import random
 from pathlib import Path
 
 from agents.roster import all_agent_ids, build_agent
@@ -148,7 +149,10 @@ def run_full_integration_test(
             # it -- see run_one_pairing's handling of agent_seed=None).
             agent_seed_base = None if randomize_seeds else base_seed
             pending.append((a_id, b_id, config, logs_dir, agent_seed_base, idx, fn))
-
+            
+    if randomize_seeds:
+        random.SystemRandom().shuffle(pending)
+        
     print(
         f"Total pairings: {len(pairings)}. Already completed: {len(completed)}. Pending: {len(pending)}."
     )

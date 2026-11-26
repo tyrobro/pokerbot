@@ -12,6 +12,8 @@ from agents.math_agents import _translate
 from ml.exploit_signal import action_to_scalar, scalar_to_action
 from ml.ml_engine import build_ml_engine
 
+MAX_SEQ_LEN = 20
+
 _MATH_RECOMMEND = {
     1: lambda state: pokerbot_core.l1_recommend_py(state),
     2: lambda state: pokerbot_core.l2_recommend_py(state),
@@ -83,27 +85,23 @@ class GridAgent(Agent):
         else:
             baseline = self._math_agent.decide_action(state)
 
-        # exploit_signal and confidence are now genuinely separate
-        # quantities (PRD-author-corrected, see ml/exploit_signal.py's
-        # module doc): exploit_signal is a DIRECTIONAL recommendation
-        # (fold-likely -> more aggression, continue-likely -> caution),
-        # confidence is the distribution's peakedness. Neither is reused
-        # for the other.
-        exploit_signal, confidence = self._ml_engine.read_opponent(self._opponent_actions)
+        exploit_signal, confidence = self._ml_engine.read_opponent(self._ml_sequence(state))
         weight = confidence_weight(self.ml_level) * confidence
 
         baseline_scalar = action_to_scalar(baseline)
         blended_scalar = baseline_scalar + weight * (exploit_signal - baseline_scalar)
-        # scalar_to_action snaps to the nearest discrete tier; the
-        # engine's own resolve_raise (Section 3.3) applies downstream to
-        # whatever RAISE/ALL_IN comes out of this, exactly as for every
-        # other agent level -- no separate bet-sizing path here.
-        final_action = scalar_to_action(blended_scalar, state.bet_to_call)
-
+        return scalar_to_action(blended_scalar, state.bet_to_call)
+    
+    def _ml_sequence(self, state) -> list:
+        """Rebuilt from scratch every decision (no accumulation, no duplicates).
+        LSTM levels get both players' actions, as in training; rule-based
+        levels get only the opponent's."""
+        entries = []
         for street, player, action_type, amount, pot_after in state.actions_so_far:
-            if player != state.own_player:
-                self._opponent_actions.append(
-                    {"street": street, "action_type": action_type, "amount": amount, "pot_before": pot_after}
-                )
-
-        return final_action
+            entries.append({"street": street, "player": player, "action_type": action_type,
+                            "amount": amount, "pot_before": max(pot_after - amount, 0)})
+        if getattr(self._ml_engine, "uses_full_hand", False):
+            seq = entries
+        else:
+            seq = [e for e in entries if e["player"] != state.own_player]
+        return seq[-MAX_SEQ_LEN:]

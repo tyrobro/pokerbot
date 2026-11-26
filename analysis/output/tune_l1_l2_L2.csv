@@ -1,0 +1,14 @@
+level,raise_above,fold_below,phase,opponent,value,extra,bust_rate
+2,0.75,0.5,tuning,L2,0.0879,599.1,0.050
+2,0.75,0.5,tuning,L3,-0.9798,586.0,0.550
+2,0.75,0.5,tuning,TitForTat,1.0266,597.9,0.150
+2,0.85,0.5,tuning,L2,-0.0050,600.0,0.000
+2,0.85,0.5,tuning,L3,-1.0515,586.9,0.500
+2,0.85,0.5,tuning,TitForTat,0.9679,599.0,0.050
+2,0.92,0.5,tuning,L2,-0.4989,600.0,0.000
+2,0.92,0.5,tuning,L3,-1.2879,589.0,0.550
+2,0.92,0.5,tuning,TitForTat,0.5317,600.0,0.000
+2,0.75,0.5,held-out,L4,0.0587,0.0265
+2,0.75,0.5,held-out,Pavlov,0.0587,0.0265
+2,0.75,0.5,held-out,Grudger,0.0587,0.0265
+2,0.75,0.5,stress,AlwaysDefect,0.0587,0.0265
