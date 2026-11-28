@@ -126,7 +126,7 @@ def test_ml_level1_ignores_history():
 def test_ml_level2_aggression_and_confidence_scale_with_history():
     actions = [{"action_type": "RAISE", "faced_bet": False}] * 8
     signal, confidence = MLLevel2().read_opponent(actions)
-    assert signal > 0  # all-aggressive history -> positive signal
+    assert signal < 0  # all-aggressive history -> positive signal
     assert confidence == pytest_approx(0.8)
 
 

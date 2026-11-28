@@ -9,7 +9,7 @@ import pokerbot_core
 from agents.base import Agent
 from agents.confidence_weight import confidence_weight
 from agents.math_agents import _translate
-from ml.exploit_signal import action_to_scalar, scalar_to_action
+from ml.exploit_signal import action_to_scalar, scalar_to_action, blend_additive
 from ml.ml_engine import build_ml_engine
 
 MAX_SEQ_LEN = 20
@@ -89,9 +89,9 @@ class GridAgent(Agent):
         weight = confidence_weight(self.ml_level) * confidence
 
         baseline_scalar = action_to_scalar(baseline)
-        blended_scalar = baseline_scalar + weight * (exploit_signal - baseline_scalar)
+        blended_scalar = blend_additive(baseline_scalar, exploit_signal, weight)
         return scalar_to_action(blended_scalar, state.bet_to_call)
-    
+        
     def _ml_sequence(self, state) -> list:
         """Rebuilt from scratch every decision (no accumulation, no duplicates).
         LSTM levels get both players' actions, as in training; rule-based

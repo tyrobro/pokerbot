@@ -22,6 +22,6 @@ class MLLevel2:
         faced_bets = sum(1 for a in opponent_actions if a.get("faced_bet"))
         aggression_factor = aggressive / len(opponent_actions)
         fold_to_bet_pct = folds / faced_bets if faced_bets > 0 else 0.0
-        exploit_signal = aggression_factor - fold_to_bet_pct
+        exploit_signal = fold_to_bet_pct - aggression_factor
         confidence = min(len(opponent_actions) / 10.0, 1.0)
         return exploit_signal, confidence

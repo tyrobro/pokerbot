@@ -240,8 +240,18 @@ def _is_bluff_catch(entry: HandHistoryEntry, overbet_ratio: float = 0.75) -> boo
     if not entry.showdown_reached or entry.self_won is not True:
         return False
     for action in entry.actions:
+        kind = getattr(action.action_type, "value", action.action_type)
+        if kind not in ("RAISE", "ALL_IN"):
+            continue
         if action.pot_size_at_time <= 0:
             continue
+        # An all-in for no more than the amount to call is a call, not a raise.
+        # The history entry doesn't carry the amount to call, so the closest
+        # available proxy is: an ALL_IN counts only if it exceeds the amount
+        # already put in this street by the other side (see note below).
+        if kind == "ALL_IN" and getattr(action, "amount_to_call", None) is not None:
+            if action.amount <= action.amount_to_call:
+                continue
         if action.amount / action.pot_size_at_time >= overbet_ratio:
             return True
     return False

@@ -180,3 +180,12 @@ def test_grudger_completes_a_full_match():
     agent = GrudgerAgent()
     result = run_match(agent, MathLevel1Agent(), seed=2, max_hands=10, blind_escalation_interval_hands=0)
     assert result["final_stack_a"] + result["final_stack_b"] == 200_000
+    
+def test_a_big_call_never_triggers_the_grudge_but_a_big_raise_does():
+    from agents.pd_archetypes import _is_bluff_catch, HandHistoryEntry, ActionRecord
+    call = HandHistoryEntry(actions=[ActionRecord("RIVER", "CALL", 900, 1000)], showdown_reached=True, self_won=True)
+    raise_ = HandHistoryEntry(actions=[ActionRecord("RIVER", "RAISE", 900, 1000)], showdown_reached=True, self_won=True)
+    shove = HandHistoryEntry(actions=[ActionRecord("RIVER", "ALL_IN", 900, 1000)], showdown_reached=True, self_won=True)
+    assert _is_bluff_catch(shove) is True
+    assert _is_bluff_catch(call) is False
+    assert _is_bluff_catch(raise_) is True
