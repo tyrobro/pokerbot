@@ -1,39 +1,26 @@
-"""Sprint 14: the L5 CFR blueprint is trained ONCE (expensive, offline)
-and shared READ-ONLY across every GridAgent(5,*) and AlwaysCooperateAgent
-instance -- Section 4.4's "fresh per pairing" requirement is about
-opponent-MEMORY, not about the trained model itself (PRD-author-
-confirmed). Retraining a fresh CFRSolver per pairing was a real
-misimplementation caught before Sprint 14's full run depended on it.
+"""Shared L5 blueprint: loaded from disk if a trained one exists (trained once by
+scripts/train_l5_blueprint.py), otherwise a small fallback is trained with a warning."""
 
-Config locked in from Sprint 14 calibration (see
-core_engine::math_engine::level5::abstraction::CFRConfig::default):
-max_raises_per_street=2 (3 OOMs at 1000 iterations), train_iterations=500
-(between the 300-iter/~3.3min and 1000-iter/~26min profiled data points).
-"""
+import warnings
+from pathlib import Path
 
 import pokerbot_core
 
+BLUEPRINT_PATH = Path(__file__).resolve().parent / "blueprints" / "l5_deep.bin"
 _shared_solver = None
 
 
-def get_shared_l5_blueprint(
-    num_buckets: int = 10,
-    bucketing_trials: int = 50,
-    max_raises_per_street: int = 2,
-    seed: int = 1,
-    train_iterations: int = 500,
-):
-    """Builds the blueprint on first call, returns the SAME instance on
-    every subsequent call -- module-level cache, not per-process-pool-
-    worker-safe on its own (see corpus_generation-style workers: each
-    worker process gets its own fresh Python interpreter and therefore
-    its own cache miss on first use within that process, which is
-    correct -- the blueprint trains once PER WORKER PROCESS, not once
-    per pairing, which is still a massive reduction from the original
-    per-pairing-instance bug)."""
+def get_shared_l5_blueprint(num_buckets=10, bucketing_trials=50, max_raises_per_street=2, seed=1,
+                            train_iterations=2000):
     global _shared_solver
     if _shared_solver is None:
-        _shared_solver = pokerbot_core.PyCFRSolver(
-            num_buckets, bucketing_trials, max_raises_per_street, seed, train_iterations
-        )
+        if BLUEPRINT_PATH.exists():
+            _shared_solver = pokerbot_core.PyDeepSolver.load(str(BLUEPRINT_PATH))
+        else:
+            warnings.warn(f"{BLUEPRINT_PATH} not found; training a small fallback L5 blueprint "
+                          f"({train_iterations} iterations). Results will not reflect the full L5.")
+            _shared_solver = pokerbot_core.PyDeepSolver(
+                num_buckets=num_buckets, bucketing_trials=bucketing_trials,
+                max_raises_per_street=max_raises_per_street, seed=seed,
+                train_iterations=train_iterations, min_depth_bb=4.0, max_depth_bb=1000.0)
     return _shared_solver

@@ -817,6 +817,31 @@ impl PyDeepSolver {
         Ok(recommended_to_py(action))
     }
 
+    fn save(&self, path: &str) -> PyResult<()> {
+        self.inner.save(path).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    #[staticmethod]
+    fn load(path: &str) -> PyResult<PyDeepSolver> {
+        DeepSolver::load(path)
+            .map(|inner| PyDeepSolver { inner })
+            .map_err(|e| PyValueError::new_err(e))
+    }
+
+    fn iterations_done(&self) -> u32 {
+        self.inner.iterations_done()
+    }
+
+    fn evaluate_vs(&mut self, opponent: &str, deals: u32, depth_bb: f64) -> PyResult<f64> {
+        let o = match opponent {
+            "uniform" => 0,
+            "call" => 1,
+            "threshold" =>2,
+            _ => return Err(PyValueError::new_err("opponent must be 'uniform', 'call' or 'threshold'")),
+        };
+        Ok(self.inner.evaluate_vs_baseline(o, deals, depth_bb))
+    }
+
     fn strategy_summary(&self) -> Vec<(String, usize, usize, f64)> {
         self.inner
             .strategy_summary()
@@ -825,6 +850,9 @@ impl PyDeepSolver {
             .collect()
     }
 
+    fn timing_ms(&self) -> (f64, f64) {
+        (self.inner.t_deal_ns as f64 / 1e6, self.inner.t_traverse_ns as f64 / 1e6)
+    }
     fn lookup_counts(&self) -> (u64, u64, u64) {
         self.inner.lookup_counts()
     }

@@ -189,3 +189,12 @@ def test_a_big_call_never_triggers_the_grudge_but_a_big_raise_does():
     assert _is_bluff_catch(shove) is True
     assert _is_bluff_catch(call) is False
     assert _is_bluff_catch(raise_) is True
+    
+def test_a_short_all_in_call_does_not_trigger_the_grudge():
+    from agents.pd_archetypes import _is_bluff_catch, HandHistoryEntry, ActionRecord
+    short = HandHistoryEntry(actions=[ActionRecord("RIVER", "ALL_IN", 800, 1000, 900)],
+                             showdown_reached=True, self_won=True)   # 800 < 900 to call
+    real = HandHistoryEntry(actions=[ActionRecord("RIVER", "ALL_IN", 900, 1000, 100)],
+                            showdown_reached=True, self_won=True)
+    assert _is_bluff_catch(short) is False
+    assert _is_bluff_catch(real) is True

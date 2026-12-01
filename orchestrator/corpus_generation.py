@@ -24,7 +24,9 @@ from pathlib import Path
 
 import pokerbot_core
 from agents.math_agents import MathLevel1Agent, MathLevel2Agent, MathLevel3Agent, MathLevel4Agent, MathLevel5Agent
+from agents.pd_archetypes import AlwaysCooperateAgent
 from orchestrator.logging import build_hand_rows
+from ml.blueprint_store import get_shared_l5_blueprint
 
 MATH_LEVELS = ["l1", "l2", "l3", "l4", "l5"]
 
@@ -33,7 +35,7 @@ _AGENT_FACTORIES = {
     "l2": lambda seed: MathLevel2Agent(),
     "l3": lambda seed: MathLevel3Agent(seed=seed),
     "l4": lambda seed: MathLevel4Agent(seed=seed),
-    "l5": lambda seed: MathLevel5Agent(seed=seed, train_iterations=30),
+    "l5": lambda seed: AlwaysCooperateAgent(shared_l5_solver=get_shared_l5_blueprint(), seed=seed),
 }
 
 

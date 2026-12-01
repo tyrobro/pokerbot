@@ -12,9 +12,24 @@ def build_hand_history_entries(hand_result: dict):
     before/after stacks are known."""
     actions_for_a = []  # B's actions, as seen by A
     actions_for_b = []  # A's actions, as seen by B
+    commit = {"A": 0, "B": 0}
+    current_street = None
     for action, pot_after in zip(hand_result["actions"], hand_result["pot_progression"]):
         pot_before = max(pot_after - action["amount"], 0)
-        record = ActionRecord(action["street"], action["action_type"], action["amount"], pot_before)
+        me = action["player"]
+        other = "B" if me == "A" else "A"
+        if action["street"] != current_street:
+            current_street = action["street"]
+            commit = {"A": 0, "B": 0}
+            if current_street == "PREFLOP":
+                # blinds aren't logged actions: infer them from the first pot
+                # (small blind about a third of it; the first actor is the small blind)
+                sb = pot_before // 3
+                commit[me], commit[other] = sb, pot_before - sb
+        to_call = max(commit[other] - commit[me], 0)
+        commit[me] += action["amount"]
+        record = ActionRecord(action["street"], action["action_type"], action["amount"],
+                              pot_before, to_call)
         if action["player"] == "A":
             actions_for_b.append(record)
         else:

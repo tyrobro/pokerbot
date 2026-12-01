@@ -18,7 +18,7 @@
 //! amounts; values are normalized by the sampled starting stack.
 
 use super::abstraction::{
-    bucketing_equity_seeded, equity_to_bucket, ActionAbstraction, CFRConfig, PRIOR_RAISES_CAP,
+    bucketing_equity_seeded, equity_to_bucket, ActionAbstraction, CFRConfig, PRIOR_RAISES_CAP, BucketConfig,
 };
 use super::cfr::sample_action;
 use super::recommend::{Actor, HandActionLogEntry};
@@ -33,6 +33,8 @@ use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::str::FromStr;
 
 const SB: f64 = 0.5;
 const BB: f64 = 1.0;
@@ -43,7 +45,36 @@ pub const NUM_SPR_BUCKETS: u8 = 7;
 /// Generous per-iteration guard; it only exists to turn a pathological
 /// blowup into a loud failure instead of a silent hang.
 const NODES_PER_ITERATION_BUDGET: u64 = 5_000_000;
+/// An entry counts as trained only if its accumulated average-strategy mass is at
+/// least this much. My estimate, not a measured value; tune it from the lookup mix.
+const MIN_TRAINED_MASS: f64 = 0.5;
 
+const BATCH: u32 = 8; // deals per parallel batch (one thread each)
+
+#[derive(Default)]
+struct Delta {
+    regret: BTreeMap<DeepKey, BTreeMap<ActionAbstraction, f64>>,
+    strat: BTreeMap<DeepKey, BTreeMap<ActionAbstraction, f64>>,
+}
+
+fn merge_delta(into: &mut Delta, other: Delta) {
+    for (k, m) in other.regret {
+        let e = into.regret.entry(k).or_default();
+        for (a, v) in m {
+            *e.entry(a).or_insert(0.0) += v;
+        }
+    }
+    for (k, m) in other.strat {
+        let e = into.strat.entry(k).or_default();
+        for (a, v) in m {
+            *e.entry(a).or_insert(0.0) += v;
+        }
+    }
+}
+
+fn is_trained(e: &Entry) -> bool {
+    e.strategy_sum.values().sum::<f64>() >= MIN_TRAINED_MASS
+}
 /// Coarse stack-to-pot bucket (effective stack / pot at the start of a street).
 pub fn spr_bucket(effective_remaining: f64, pot: f64) -> u8 {
     if pot <= 0.0 {
@@ -561,6 +592,113 @@ fn action_to_recommended(a: ActionAbstraction) -> RecommendedAction {
     }
 }
 
+/// Builds one deal (cards, per-street equity buckets, sampled depth) from its own
+/// seed, so deals can be built on any thread and still be reproducible.
+fn make_deal(bucket_config: BucketConfig, depth_range_bb: (f64, f64), seed: u64) -> Deal {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let (lo, hi) = depth_range_bb;
+    let stack = if (hi - lo).abs() < 1e-9 { lo } else { rng.gen_range(lo.ln()..hi.ln()).exp() };
+
+    let mut deck: Vec<Card> = Vec::with_capacity(52);
+    for suit in 0..4u8 {
+        for rank in 2..=14u8 {
+            deck.push(Card { rank, suit });
+        }
+    }
+    deck.shuffle(&mut rng);
+    let hole_a = [deck[0], deck[1]];
+    let hole_b = [deck[2], deck[3]];
+    let board: [Card; 5] = [deck[4], deck[5], deck[6], deck[7], deck[8]];
+
+    let mut bucket_a = [0u8; 4];
+    let mut bucket_b = [0u8; 4];
+    for (idx, street) in
+        [Street::Preflop, Street::Flop, Street::Turn, Street::River].into_iter().enumerate()
+    {
+        let n = board_len_for(street);
+        let ea = bucketing_equity_seeded(hole_a, &board[0..n], &bucket_config, &mut rng);
+        let eb = bucketing_equity_seeded(hole_b, &board[0..n], &bucket_config, &mut rng);
+        bucket_a[idx] = equity_to_bucket(ea, bucket_config.num_buckets);
+        bucket_b[idx] = equity_to_bucket(eb, bucket_config.num_buckets);
+    }
+    Deal { hole_a, hole_b, board, bucket_a, bucket_b, stack }
+}
+
+/// Builds deals for `seeds` across all cores. Output order matches `seeds`, so the
+/// result is identical to building them one by one.
+fn make_deals_parallel(bucket_config: BucketConfig, depth: (f64, f64), seeds: &[u64]) -> Vec<Deal> {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1);
+    let chunk = ((seeds.len() + threads - 1) / threads).max(1);
+    let mut out = Vec::with_capacity(seeds.len());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = seeds
+            .chunks(chunk)
+            .map(|c| {
+                s.spawn(move || {
+                    c.iter().map(|&sd| make_deal(bucket_config, depth, sd)).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in handles {
+            out.extend(h.join().expect("deal-building thread panicked"));
+        }
+    });
+    out
+}
+
+fn action_token(a: ActionAbstraction) -> &'static str {
+    match a {
+        ActionAbstraction::Fold => "F",
+        ActionAbstraction::CheckCall => "C",
+        ActionAbstraction::Raise(PotFraction::Quarter) => "R25",
+        ActionAbstraction::Raise(PotFraction::Half) => "R50",
+        ActionAbstraction::Raise(PotFraction::ThreeQuarter) => "R75",
+        ActionAbstraction::Raise(PotFraction::Full) => "R100",
+        ActionAbstraction::AllIn => "A",
+    }
+}
+
+fn parse_action_token(t: &str) -> Option<ActionAbstraction> {
+    Some(match t {
+        "F" => ActionAbstraction::Fold,
+        "C" => ActionAbstraction::CheckCall,
+        "R25" => ActionAbstraction::Raise(PotFraction::Quarter),
+        "R50" => ActionAbstraction::Raise(PotFraction::Half),
+        "R75" => ActionAbstraction::Raise(PotFraction::ThreeQuarter),
+        "R100" => ActionAbstraction::Raise(PotFraction::Full),
+        "A" => ActionAbstraction::AllIn,
+        _ => return None,
+    })
+}
+
+fn street_from_index(i: u8) -> Option<Street> {
+    match i {
+        0 => Some(Street::Preflop),
+        1 => Some(Street::Flop),
+        2 => Some(Street::Turn),
+        3 => Some(Street::River),
+        _ => None,
+    }
+}
+
+fn parse_num<T: FromStr>(s: &str, what: &str, line: usize) -> Result<T, String> {
+    s.parse::<T>().map_err(|_| format!("line {line}: bad {what} '{s}'"))
+}
+
+fn parse_pairs(s: &str, line: usize) -> Result<Vec<(ActionAbstraction, f64)>, String> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let (tok, val) = part.split_once('=').ok_or_else(|| format!("line {line}: bad pair '{part}'"))?;
+        let a = parse_action_token(tok).ok_or_else(|| format!("line {line}: unknown action '{tok}'"))?;
+        out.push((a, parse_num::<f64>(val, "number", line)?));
+    }
+    Ok(out)
+}
+
+fn format_pairs(m: &BTreeMap<ActionAbstraction, f64>) -> String {
+    m.iter().map(|(a, v)| format!("{}={:e}", action_token(*a), v)).collect::<Vec<_>>().join(",")
+}
+
 pub struct DeepSolver {
     config: CFRConfig,
     depth_range_bb: (f64, f64),
@@ -572,6 +710,8 @@ pub struct DeepSolver {
     lookup_exact: AtomicU64,
     lookup_nearest: AtomicU64,
     lookup_l4: AtomicU64,
+    pub t_deal_ns: u64, 
+    pub t_traverse_ns: u64,
 }
 
 impl DeepSolver {
@@ -591,7 +731,197 @@ impl DeepSolver {
             lookup_exact: AtomicU64::new(0),
             lookup_nearest: AtomicU64::new(0),
             lookup_l4: AtomicU64::new(0),
+            t_deal_ns: 0,
+            t_traverse_ns: 0,
         }
+    }
+
+    pub fn iterations_done(&self) -> u32 {
+        self.iteration
+    }
+
+    /// Plain-text snapshot: a header line, then one tab-separated line per info set
+    /// (key fields, strategy sums, regret sums). Written to <path>.tmp and renamed,
+    /// so an interrupted save never destroys the previous file.
+    pub fn save(&self, path: &str) -> std::io::Result<()> {
+        let tmp = format!("{path}.tmp");
+        {
+            let mut w = BufWriter::new(std::fs::File::create(&tmp)?);
+            let b = self.config.buckets;
+            writeln!(
+                w,
+                "DEEPBP2\t{}\t{}\t{}\t{}\t{}\t{}",
+                b.num_buckets, b.bucketing_trials, self.config.max_raises_per_street,
+                self.depth_range_bb.0, self.depth_range_bb.1, self.iteration
+            )?;
+            for (key, e) in &self.regrets {
+                let acts = if key.street_actions.is_empty() {
+                    "-".to_string()
+                } else {
+                    key.street_actions.iter().map(|a| action_token(*a)).collect::<Vec<_>>().join(",")
+                };
+                writeln!(
+                    w,
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    key.bucket, street_index(key.street), key.raises_this_street,
+                    key.facing_bet as u8, key.prior_raises, key.spr_bucket, acts,
+                    format_pairs(&e.strategy_sum), format_pairs(&e.regret_sum)
+                )?;
+            }
+            w.flush()?;
+        }
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn load(path: &str) -> Result<DeepSolver, String> {
+        let f = std::fs::File::open(path).map_err(|e| format!("cannot open {path}: {e}"))?;
+        let mut lines = BufReader::new(f).lines();
+        let header = lines
+            .next()
+            .ok_or_else(|| "empty file".to_string())?
+            .map_err(|e| e.to_string())?;
+        let h: Vec<&str> = header.split('\t').collect();
+        if h.len() != 7 || h[0] != "DEEPBP2" {
+            return Err(format!("not a DEEPBP2 blueprint file: '{header}'"));
+        }
+        let num_buckets: u8 = parse_num(h[1], "num_buckets", 1)?;
+        let trials: u32 = parse_num(h[2], "bucketing_trials", 1)?;
+        let max_raises: u8 = parse_num(h[3], "max_raises", 1)?;
+        let lo: f64 = parse_num(h[4], "min depth", 1)?;
+        let hi: f64 = parse_num(h[5], "max depth", 1)?;
+        let iteration: u32 = parse_num(h[6], "iteration", 1)?;
+        if !(lo >= MIN_DEPTH_BB && hi >= lo) {
+            return Err("bad depth range in header".to_string());
+        }
+        let config = CFRConfig {
+            buckets: BucketConfig { num_buckets, bucketing_trials: trials },
+            max_raises_per_street: max_raises,
+        };
+        let mut solver = DeepSolver::new(config, iteration as u64 + 1, (lo, hi));
+        solver.iteration = iteration;
+
+        for (i, line) in lines.enumerate() {
+            let n = i + 2;
+            let line = line.map_err(|e| e.to_string())?;
+            if line.is_empty() {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() != 9 {
+                return Err(format!("line {n}: expected 9 fields, found {}", f.len()));
+            }
+            let bucket: u8 = parse_num(f[0], "bucket", n)?;
+            if bucket >= num_buckets {
+                return Err(format!("line {n}: bucket {bucket} out of range"));
+            }
+            let street = street_from_index(parse_num(f[1], "street", n)?)
+                .ok_or_else(|| format!("line {n}: bad street"))?;
+            let street_actions: Vec<ActionAbstraction> = if f[6] == "-" {
+                Vec::new()
+            } else {
+                f[6].split(',')
+                    .map(|t| parse_action_token(t).ok_or_else(|| format!("line {n}: unknown action '{t}'")))
+                    .collect::<Result<_, _>>()?
+            };
+            let key = DeepKey {
+                bucket,
+                street,
+                raises_this_street: parse_num(f[2], "raises", n)?,
+                facing_bet: parse_num::<u8>(f[3], "facing_bet", n)? != 0,
+                street_actions,
+                prior_raises: parse_num(f[4], "prior_raises", n)?,
+                spr_bucket: parse_num(f[5], "spr_bucket", n)?,
+            };
+            let legal = legal_for_key(&key, max_raises);
+            let mut entry = Entry::new(&legal);
+            for (a, v) in parse_pairs(f[7], n)? {
+                if !entry.strategy_sum.contains_key(&a) {
+                    return Err(format!("line {n}: action not legal for this key"));
+                }
+                entry.strategy_sum.insert(a, v);
+            }
+            for (a, v) in parse_pairs(f[8], n)? {
+                if !entry.regret_sum.contains_key(&a) {
+                    return Err(format!("line {n}: action not legal for this key"));
+                }
+                entry.regret_sum.insert(a, v);
+            }
+            solver.regrets.insert(key, entry);
+        }
+        Ok(solver)
+    }
+
+    /// Mean value, in big blinds per hand, of this solver's trained strategy against a
+    /// baseline, played inside the training game itself (same Node machinery, same
+    /// payoffs) at one fixed starting depth, over both seats. opponent: 0 = uniform
+    /// random over legal actions, 1 = always check/call.
+    pub fn evaluate_vs_baseline(&mut self, opponent: u8, deals: u32, depth_bb: f64) -> f64 {
+        let saved = self.depth_range_bb;
+        self.depth_range_bb = (depth_bb, depth_bb);
+        let max_raises = self.config.max_raises_per_street;
+        let (mut total, mut n) = (0.0f64, 0u32);
+
+        for _ in 0..deals {
+            let deal = self.sample_deal();
+            for &me in &[Role::A, Role::B] {
+                let mut node = Node::root(deal.stack);
+                let mut value_to_a = 0.0;
+                for _ in 0..200 {
+                    let key = node.key(&deal);
+                    let legal = legal_for_key(&key, max_raises);
+                    let action = if node.acting == me {
+                        let strat = self
+                            .regrets
+                            .get(&key)
+                            .filter(|e| is_trained(e))
+                            .map(|e| e.average_strategy())
+                            .or_else(|| self.nearest_entry(&key).map(|e| e.average_strategy()));
+                        match strat {
+                            Some(s) => sample_action(&s, &legal, &mut self.rng),
+                            None => legal[self.rng.gen_range(0..legal.len())],
+                        }
+                    } else if opponent == 0 {
+                        legal[self.rng.gen_range(0..legal.len())]
+                    } else if opponent == 2 {
+                        // threshold opponent: bucket (equity rank) as its strength measure
+                        let nb = self.config.buckets.num_buckets as f64;
+                        let b = match node.acting { Role::A => deal.bucket_a, Role::B => deal.bucket_b }
+                            [street_index(node.street)] as f64;
+                        let strength = (b + 0.5) / nb;
+                        let pac = node.pot() + node.to_call();
+                        let req = if pac > 0.0 { node.to_call() / pac } else { 0.0 };
+                        let half = ActionAbstraction::Raise(PotFraction::Half);
+                        if strength >= 0.85 && node.raises == 0 && legal.contains(&half) {
+                            half
+                        } else if !node.facing_bet() || strength >= req {
+                            ActionAbstraction::CheckCall
+                        } else {
+                            ActionAbstraction::Fold
+                        }
+                    } else {
+                        ActionAbstraction::CheckCall
+                    };
+                    match apply_action(&node, action, deal.stack) {
+                        StepResult::Fold => {
+                            value_to_a = fold_value_to_a(&node, node.acting);
+                            break;
+                        }
+                        StepResult::Continue(next) => node = next,
+                        StepResult::StreetClosed(closed) => match next_decision_node(&closed, deal.stack) {
+                            Some(next) => node = next,
+                            None => {
+                                value_to_a = showdown_value_to_a(&deal, &closed);
+                                break;
+                            }
+                        },
+                    }
+                }
+                total += for_role(me, value_to_a);
+                n += 1;
+            }
+        }
+        self.depth_range_bb = saved;
+        total / n.max(1) as f64
     }
 
     pub fn config(&self) -> &CFRConfig {
@@ -611,61 +941,140 @@ impl DeepSolver {
         )
     }
 
-    fn sample_deal(&mut self) -> Deal {
-        let (lo, hi) = self.depth_range_bb;
-        let stack = if (hi - lo).abs() < 1e-9 {
-            lo
-        } else {
-            self.rng.gen_range(lo.ln()..hi.ln()).exp()
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_ro(
+        &self, deal: &Deal, node: &Node, traverser: Role, own_reach: f64,
+        rng: &mut StdRng, delta: &mut Delta, visits: &mut u64, budget: u64,
+    ) -> f64 {
+        *visits += 1;
+        assert!(*visits < budget, "DeepSolver exceeded its node budget -- likely a tree blowup");
+
+        let key = node.key(deal);
+        let legal = legal_for_key(&key, self.config.max_raises_per_street);
+        let strategy: BTreeMap<ActionAbstraction, f64> = match self.regrets.get(&key) {
+            Some(e) => e.current_strategy(),
+            None => {
+                let n = legal.len() as f64;
+                legal.iter().map(|&a| (a, 1.0 / n)).collect()
+            }
         };
 
-        let mut deck: Vec<Card> = Vec::with_capacity(52);
-        for suit in 0..4u8 {
-            for rank in 2..=14u8 {
-                deck.push(Card { rank, suit });
+        if node.acting == traverser {
+            let mut vals = Vec::with_capacity(legal.len());
+            let mut node_value = 0.0;
+            for &a in &legal {
+                let p = strategy[&a];
+                let v = self.step_ro(deal, node, a, traverser, own_reach * p, rng, delta, visits, budget);
+                node_value += p * v;
+                vals.push(v);
+            }
+            let r = delta.regret.entry(key.clone()).or_default();
+            let s = delta.strat.entry(key).or_default();
+            for (i, &a) in legal.iter().enumerate() {
+                *r.entry(a).or_insert(0.0) += vals[i] - node_value;
+                *s.entry(a).or_insert(0.0) += own_reach * strategy[&a];
+            }
+            node_value
+        } else {
+            let a = sample_action(&strategy, &legal, rng);
+            self.step_ro(deal, node, a, traverser, own_reach, rng, delta, visits, budget)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_ro(
+        &self, deal: &Deal, node: &Node, action: ActionAbstraction, traverser: Role, own_reach: f64,
+        rng: &mut StdRng, delta: &mut Delta, visits: &mut u64, budget: u64,
+    ) -> f64 {
+        match apply_action(node, action, deal.stack) {
+            StepResult::Fold => for_role(traverser, fold_value_to_a(node, node.acting) / deal.stack),
+            StepResult::Continue(next) => {
+                self.traverse_ro(deal, &next, traverser, own_reach, rng, delta, visits, budget)
+            }
+            StepResult::StreetClosed(closed) => match next_decision_node(&closed, deal.stack) {
+                Some(next) => self.traverse_ro(deal, &next, traverser, own_reach, rng, delta, visits, budget),
+                None => for_role(traverser, showdown_value_to_a(deal, &closed) / deal.stack),
+            },
+        }
+    }
+
+    /// One deal per thread, all against the same frozen tables.
+    fn run_batch(&self, seeds: &[u64]) -> Vec<Delta> {
+        let budget = NODES_PER_ITERATION_BUDGET * seeds.len() as u64;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = seeds
+                .iter()
+                .map(|&sd| {
+                    s.spawn(move || {
+                        let deal = make_deal(self.config.buckets, self.depth_range_bb, sd);
+                        let mut rng = StdRng::seed_from_u64(sd.wrapping_add(0x9E37_79B9_7F4A_7C15));
+                        let mut delta = Delta::default();
+                        let mut visits = 0u64;
+                        for &tr in &[Role::A, Role::B] {
+                            let root = Node::root(deal.stack);
+                            let _ = self.traverse_ro(&deal, &root, tr, 1.0, &mut rng, &mut delta, &mut visits, budget);
+                        }
+                        delta
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().expect("traversal thread panicked")).collect()
+        })
+    }
+
+    fn apply_delta(&mut self, delta: Delta, d: Discounts) {
+        let max_raises = self.config.max_raises_per_street;
+        for (key, regs) in delta.regret {
+            let legal = legal_for_key(&key, max_raises);
+            let entry = self.regrets.entry(key).or_insert_with(|| Entry::new(&legal));
+            for (a, r) in regs {
+                let cur = entry.regret_sum.get(&a).copied().unwrap_or(0.0);
+                let disc = if r >= 0.0 { d.pos } else { d.neg };
+                entry.regret_sum.insert(a, cur * disc + r);
             }
         }
-        deck.shuffle(&mut self.rng);
-        let hole_a = [deck[0], deck[1]];
-        let hole_b = [deck[2], deck[3]];
-        let board: [Card; 5] = [deck[4], deck[5], deck[6], deck[7], deck[8]];
-
-        let bucket_config = self.config.buckets;
-        let mut bucket_a = [0u8; 4];
-        let mut bucket_b = [0u8; 4];
-        for (idx, street) in
-            [Street::Preflop, Street::Flop, Street::Turn, Street::River].into_iter().enumerate()
-        {
-            let n = board_len_for(street);
-            let ea = bucketing_equity_seeded(hole_a, &board[0..n], &bucket_config, &mut self.rng);
-            let eb = bucketing_equity_seeded(hole_b, &board[0..n], &bucket_config, &mut self.rng);
-            bucket_a[idx] = equity_to_bucket(ea, bucket_config.num_buckets);
-            bucket_b[idx] = equity_to_bucket(eb, bucket_config.num_buckets);
+        for (key, ss) in delta.strat {
+            let legal = legal_for_key(&key, max_raises);
+            let entry = self.regrets.entry(key).or_insert_with(|| Entry::new(&legal));
+            for (a, v) in ss {
+                let cur = entry.strategy_sum.get(&a).copied().unwrap_or(0.0);
+                entry.strategy_sum.insert(a, cur * d.strat + v);
+            }
         }
-        Deal { hole_a, hole_b, board, bucket_a, bucket_b, stack }
+    }
+
+    fn sample_deal(&mut self) -> Deal {
+        let seed: u64 = self.rng.gen();
+        make_deal(self.config.buckets, self.depth_range_bb, seed)
     }
 
     /// External-sampling Discounted CFR (alpha=1.5, beta=0.5, gamma=2), same
     /// schedule as cfr.rs.
     pub fn train(&mut self, iterations: u32) {
-        self.node_visits = 0;
-        self.node_budget = (iterations as u64).saturating_mul(NODES_PER_ITERATION_BUDGET);
-        for _ in 0..iterations {
-            self.iteration += 1;
+        let mut remaining = iterations;
+        while remaining > 0 {
+            let batch = remaining.min(BATCH);
+            let seeds: Vec<u64> = (0..batch).map(|_| self.rng.gen()).collect();
+
+            let t0 = std::time::Instant::now();
+            let mut deltas = self.run_batch(&seeds).into_iter();
+            let mut merged = deltas.next().unwrap_or_default();
+            for dl in deltas {
+                merge_delta(&mut merged, dl);
+            }
+            self.iteration += batch;
             let t = self.iteration as f64;
             let d = Discounts {
                 pos: t.powf(1.5) / (t.powf(1.5) + 1.0),
                 neg: t.powf(0.5) / (t.powf(0.5) + 1.0),
                 strat: (t / (t + 1.0)).powi(2),
             };
-            let deal = self.sample_deal();
-            for &traverser in &[Role::A, Role::B] {
-                let root = Node::root(deal.stack);
-                let _ = self.traverse(&deal, &root, traverser, 1.0, d);
-            }
+            self.apply_delta(merged, d);
+            self.t_traverse_ns += t0.elapsed().as_nanos() as u64; // whole batch; t_deal_ns now stays 0
+            remaining -= batch;
         }
     }
-
+    
     fn traverse(
         &mut self,
         deal: &Deal,
@@ -772,7 +1181,7 @@ impl DeepSolver {
                             continue;
                         }
                         let cand = DeepKey { bucket: bb as u8, spr_bucket: ss as u8, ..key.clone() };
-                        if let Some(e) = self.regrets.get(&cand) {
+                        if let Some(e) = self.regrets.get(&cand) .filter(|e| is_trained(e)){
                             return Some(e);
                         }
                     }
@@ -811,7 +1220,7 @@ impl DeepSolver {
             spr_bucket: ctx.spr_bucket,
         };
 
-        let entry = if let Some(e) = self.regrets.get(&key) {
+        let entry = if let Some(e) = self.regrets.get(&key).filter(|e| is_trained(e)) {
             self.lookup_exact.fetch_add(1, Ordering::Relaxed);
             e
         } else if let Some(e) = self.nearest_entry(&key) {
@@ -932,6 +1341,55 @@ mod tests {
         assert_eq!(showdown_value_to_a(&deal, &closed), 50.0);
     }
 
+    #[test]
+    fn save_then_load_restores_the_solver_exactly() {
+        let mut a = DeepSolver::new(tiny_config(), 3, (4.0, 100.0));
+        a.train(40);
+        let path = std::env::temp_dir().join(format!("deepbp_rt_{}.txt", std::process::id()));
+        let p = path.to_str().unwrap();
+        a.save(p).unwrap();
+        let b = DeepSolver::load(p).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(a.regrets, b.regrets);
+        assert_eq!(a.iteration, b.iteration);
+        assert_eq!(a.config().buckets.num_buckets, b.config().buckets.num_buckets);
+        let s = st(Street::Preflop, 150, 99_950, 99_900, 50, true);
+        assert_eq!(call_recommend(&a, &s), call_recommend(&b, &s));
+    }
+
+    #[test]
+    fn load_rejects_missing_and_corrupt_files() {
+        assert!(DeepSolver::load("definitely/not/a/file.bin").is_err());
+        let path = std::env::temp_dir().join(format!("deepbp_bad_{}.txt", std::process::id()));
+        std::fs::write(&path, "garbage\nmore garbage\n").unwrap();
+        assert!(DeepSolver::load(path.to_str().unwrap()).is_err());
+        std::fs::remove_file(&path).ok();
+    }
+    
+   #[test]
+    fn recommend_skips_untrained_exact_entries_and_uses_a_trained_neighbour() {
+        let mut solver = DeepSolver::new(tiny_config(), 1, (4.0, 50.0));
+        let s = st(Street::Preflop, 150, 99_950, 99_900, 50, true);
+        let spr = spr_bucket(99_900.0, 150.0);
+        let legal = legal_actions(true, 0, 1, true);
+        for b in 0..solver.config.buckets.num_buckets {
+            let key = DeepKey {
+                bucket: b, street: Street::Preflop, raises_this_street: 0, facing_bet: true,
+                street_actions: vec![], prior_raises: 0, spr_bucket: spr,
+            };
+            let mut e = Entry::new(&legal); // untrained: zero strategy mass
+            if b == 0 {
+                e.strategy_sum.insert(ActionAbstraction::CheckCall, 1.0);
+            }
+            solver.regrets.insert(key, e);
+        }
+        // Whatever bucket AK suited lands in holds an untrained (uniform) entry, so the
+        // lookup must fall through to the one trained entry.
+        assert_eq!(call_recommend(&solver, &s), RecommendedAction::CheckOrCall);
+        assert_eq!(solver.lookup_counts(), (0, 1, 0));
+    }
+
     fn random_path(deal: &Deal, rng: &mut StdRng, max_raises: u8) -> f64 {
         let mut node = Node::root(deal.stack);
         for _ in 0..200 {
@@ -1049,6 +1507,19 @@ mod tests {
             &level4::RangeConfig::default(),
             &MonteCarloConfig { trials: 200, seed: Some(1) },
         )
+    }
+
+    #[test]
+    fn parallel_deal_building_matches_sequential() {
+        let cfg = tiny_config();
+        let seeds: Vec<u64> = (100..140).collect();
+        let par = make_deals_parallel(cfg.buckets, (4.0, 100.0), &seeds);
+        for (sd, p) in seeds.iter().zip(par.iter()) {
+            let s = make_deal(cfg.buckets, (4.0, 100.0), *sd);
+            assert_eq!(s.bucket_a, p.bucket_a);
+            assert_eq!(s.bucket_b, p.bucket_b);
+            assert_eq!(s.stack, p.stack);
+        }
     }
 
     #[test]

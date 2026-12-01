@@ -42,6 +42,7 @@ class ActionRecord:
     action_type: str
     amount: int
     pot_size_at_time: int
+    amount_to_call: int | None = None
 
 
 @dataclass
